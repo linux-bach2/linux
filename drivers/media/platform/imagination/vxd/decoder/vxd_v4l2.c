@@ -418,6 +418,10 @@ static void return_worker(void *work)
 	ctx = res->ctx;
 	dev = ctx->dev->dev;
 	switch (res->type) {
+	case VXD_CB_ERROR_FATAL:
+		/* the picture will not be reported as decoded: end the job anyway */
+		v4l2_m2m_job_finish(ctx->dev->m2m_dev, ctx->fh.m2m_ctx);
+		break;
 	case VXD_CB_PICT_DECODED:
 		v4l2_m2m_job_finish(ctx->dev->m2m_dev, ctx->fh.m2m_ctx);
 		ktime_get_real_ts64(&time);
@@ -632,6 +636,23 @@ static void vxd_return_resource(void *ctx_handle, enum vxd_cb_type type,
 			v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
 		} else {
 			ctx->flag_last = TRUE;
+		}
+		/*
+		 * The failed picture never produces VXD_CB_PICT_DECODED, so the m2m job would stay
+		 * running and STREAMOFF/release would wait for it forever (v4l2_m2m_cancel_job, task in
+		 * D state, device unusable until reboot). Finish it from a work item, as for a decoded
+		 * picture (this callback can come from device_run).
+		 */
+		res = kzalloc(sizeof(*res), GFP_KERNEL);
+		if (res) {
+			res->ctx = ctx;
+			res->type = type;
+			res->buf_map_id = buf_map_id;
+			init_work(&res->work, return_worker, HWA_DECODER);
+			if (res->work)
+				schedule_work(res->work);
+			else
+				kfree(res);
 		}
 		break;
 	default:
@@ -1316,6 +1337,12 @@ static int vxd_dec_release(struct file *file)
 
 		core_stream_flush(ctx->res_str_id, TRUE);
 	}
+	/*
+	 * The core is stopped: a job that is still marked running will never complete, and
+	 * v4l2_m2m_ctx_release() below would wait for it forever. No-op when this context is not
+	 * the running one.
+	 */
+	v4l2_m2m_job_finish(vxd->m2m_dev, ctx->fh.m2m_ctx);
 
 	list_for_each(list, &ctx->out_buffers) {
 		buf = list_entry(list, struct vxd_buffer, list);
