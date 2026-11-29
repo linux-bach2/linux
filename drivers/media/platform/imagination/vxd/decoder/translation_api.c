@@ -1476,8 +1476,8 @@ int translation_ctrl_alloc_prepare(struct vdec_str_configdata *pstr_config_data,
 	buffers.recon_pict = dec_pict->recon_pict;
 	buffers.alt_pict = dec_pict->alt_pict;
 
-#ifdef HAS_HEVC
 	/* Set pipe offsets to device buffers */
+#ifdef HAS_HEVC
 	if (pstr_config_data->vid_std == VDEC_STD_HEVC) {
 		/* FW in multipipe requires this buffers to be allocated per stream */
 		if (picture->pict_res_int && picture->pict_res_int->seq_resint &&
@@ -1488,7 +1488,9 @@ int translation_ctrl_alloc_prepare(struct vdec_str_configdata *pstr_config_data,
 			buffers.auxline_bufinfo =
 				&picture->pict_res_int->seq_resint->aux_buffer->ddbuf_info;
 		}
-	} else {
+	} else
+#endif
+	{
 		buffers.intra_bufinfo = dec_pict->intra_bufinfo;
 		buffers.auxline_bufinfo = dec_pict->auxline_bufinfo;
 	}
@@ -1499,7 +1501,6 @@ int translation_ctrl_alloc_prepare(struct vdec_str_configdata *pstr_config_data,
 	if (buffers.auxline_bufinfo)
 		buffers.auxline_bufsize_per_pipe = buffers.auxline_bufinfo->buf_size /
 			core_props->num_pixel_pipes;
-#endif
 
 #ifdef ERROR_CONCEALMENT
 	if (picture->pict_res_int && picture->pict_res_int->seq_resint)
