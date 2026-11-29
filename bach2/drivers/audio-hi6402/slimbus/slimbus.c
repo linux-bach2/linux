@@ -2352,12 +2352,7 @@ static int __init slimbus_init(void)
 	return ret;
 }
 
-static void __exit slimbus_exit(void)
-{
-	platform_driver_unregister(&slimbus_driver);
-}
 fs_initcall(slimbus_init);
-module_exit(slimbus_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Hisilicon");

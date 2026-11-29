@@ -821,11 +821,6 @@ static int __init asp_dma_init(void)
 }
 module_init(asp_dma_init);
 
-static void __exit asp_dma_exit(void)
-{
-	platform_driver_unregister(&asp_dma_driver);
-}
-module_exit(asp_dma_exit);
 
 MODULE_AUTHOR("LiuJinHong <liujinhong@hisilicon.com>");
 MODULE_DESCRIPTION("Hisilicon (R) ASP DMA Driver");

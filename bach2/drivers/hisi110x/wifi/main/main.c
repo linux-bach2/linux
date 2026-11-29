@@ -795,7 +795,7 @@ oal_module_exit(wifi_sysfs_exit);
 #endif
 #else
 oal_module_init(hi1102_host_main_init);
-oal_module_exit(hi1102_host_main_exit);
+/* Keep this module loaded until Hi110x teardown is safe. */
 #endif
 #elif  (_PRE_PRODUCT_ID_HI1151==_PRE_PRODUCT_ID)
 oal_module_init(hi1151_main_init);

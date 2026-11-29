@@ -700,12 +700,7 @@ static int __init hi_cdcctrl_init(void)
 	return platform_driver_register(&hi_cdc_ctrl_driver);
 }
 
-static void __exit hi_cdcctrl_exit(void)
-{
-	platform_driver_unregister(&hi_cdc_ctrl_driver);
-}
 fs_initcall_sync(hi_cdcctrl_init);
-module_exit(hi_cdcctrl_exit);
 
 MODULE_DESCRIPTION("hisi codec controller");
 MODULE_AUTHOR("dingqing <dingqing@hisilicon.com>");

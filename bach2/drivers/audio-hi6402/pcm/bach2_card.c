@@ -109,6 +109,11 @@ static struct platform_driver bach2_card_driver = {
 	.probe = bach2_card_probe,
 	.driver = { .name = "bach2-hi6402-card", .of_match_table = bach2_card_of_match },
 };
-module_platform_driver(bach2_card_driver);
+/* Module removal is disabled until the HiFi stack can be torn down safely. */
+static int __init bach2_card_init(void)
+{
+	return platform_driver_register(&bach2_card_driver);
+}
+module_init(bach2_card_init);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("bach2 HI6402 one-link ALSA card (DSP-free playback)");

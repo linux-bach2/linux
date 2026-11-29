@@ -299,6 +299,11 @@ static struct platform_driver bach2_asp_driver = {
 	.probe = bach2_asp_probe,
 	.driver = { .name = "bach2-asp", .of_match_table = bach2_asp_of_match },
 };
-module_platform_driver(bach2_asp_driver);
+/* Keep the shared audio providers registered until reboot. */
+static int __init bach2_asp_init(void)
+{
+	return platform_driver_register(&bach2_asp_driver);
+}
+module_init(bach2_asp_init);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("bach2 ASP power regulator and audio clocks via LPM3 mailbox");

@@ -5423,12 +5423,7 @@ static int __init hi6402_platform_init(void)
 	return platform_driver_register(&hi6402_platform_driver);
 }
 
-static void __exit hi6402_platform_exit(void)
-{
-	platform_driver_unregister(&hi6402_platform_driver);
-}
 fs_initcall_sync(hi6402_platform_init);
-module_exit(hi6402_platform_exit);
 
 MODULE_DESCRIPTION("hi6402");
 MODULE_AUTHOR("guzhengming <guzhengming@hisilicon.com>");

@@ -574,13 +574,7 @@ static int __init hi64xx_irq_init(void)
 	return platform_driver_register(&hi64xx_irq_driver);
 }
 
-static void __exit hi64xx_irq_exit(void)
-{
-	platform_driver_unregister(&hi64xx_irq_driver);
-}
-
 fs_initcall_sync(hi64xx_irq_init);
-module_exit(hi64xx_irq_exit);
 
 MODULE_DESCRIPTION("hi64xx irq controller driver");
 MODULE_AUTHOR("liuyang <liuyang66@hisilicon.com>");

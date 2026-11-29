@@ -395,7 +395,7 @@ oal_module_exit(plat_sysfs_exit);
 #else
 //#ifdef CONFIG_HI1102_PLATFORM_MODULE
 oal_module_init(plat_init);
-oal_module_exit(plat_exit);
+/* Keep this module loaded until Hi110x teardown is safe. */
 #endif
 
 

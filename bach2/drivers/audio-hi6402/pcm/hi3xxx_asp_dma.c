@@ -1400,7 +1400,12 @@ static struct platform_driver hi3xxx_asp_dmac_driver = {
 	.probe	= hi3xxx_asp_dmac_probe,
 	.remove = hi3xxx_asp_dmac_remove_void,
 };
-module_platform_driver(hi3xxx_asp_dmac_driver);
+/* Keep the PCM provider registered until reboot. */
+static int __init hi3xxx_asp_dmac_init(void)
+{
+	return platform_driver_register(&hi3xxx_asp_dmac_driver);
+}
+module_init(hi3xxx_asp_dmac_init);
 
 MODULE_AUTHOR("chengong <apollo.chengong@huawei.com>");
 MODULE_DESCRIPTION("Hi3xxx ASP DMA Platform Driver");
