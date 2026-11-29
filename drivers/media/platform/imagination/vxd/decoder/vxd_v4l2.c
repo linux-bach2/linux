@@ -660,6 +660,11 @@ static int vxd_dec_submit_opconfig(struct vxd_dec_ctx *ctx)
 	return ret;
 }
 
+static unsigned int get_sizeimage(int w, int h, struct vxd_dec_fmt *fmt, int plane);
+static unsigned int get_stride(int w, struct vxd_dec_fmt *fmt);
+static void vxd_dec_apply_capture_fmt(struct vxd_dec_ctx *ctx, struct vxd_dec_q_data *q_data,
+				      struct v4l2_format *f);
+
 static int vxd_dec_queue_setup(struct vb2_queue *vq,
 			       unsigned int *nbuffers,
 			       unsigned int *nplanes,
@@ -687,6 +692,31 @@ static int vxd_dec_queue_setup(struct vb2_queue *vq,
 		}
 
 		return 0;
+	}
+
+	/*
+	 * Userspace that only read the CAPTURE format (G_FMT, as GStreamer's v4l2h264dec does) never
+	 * configured the output pipeline, and capture STREAMON would fail (stream not configured). Apply
+	 * the format G_FMT reports now, before the buffers are sized, so the buffers match the layout the
+	 * hardware will write.
+	 */
+	if (!V4L2_TYPE_IS_OUTPUT(vq->type) && ctx->stream_created && !ctx->stream_configured) {
+		struct v4l2_format f = { .type = vq->type };
+		struct v4l2_pix_format_mplane *pix_mp = &f.fmt.pix_mp;
+
+		pix_mp->pixelformat = q_data->fmt->fourcc;
+		pix_mp->width = ctx->width;
+		pix_mp->height = ctx->height;
+		pix_mp->num_planes = q_data->fmt->num_planes;
+		for (i = 0; i < pix_mp->num_planes; i++) {
+			pix_mp->plane_fmt[i].bytesperline = get_stride(pix_mp->width, q_data->fmt);
+			pix_mp->plane_fmt[i].sizeimage =
+				get_sizeimage(pix_mp->plane_fmt[i].bytesperline, pix_mp->height,
+					      q_data->fmt, i);
+		}
+		q_data->width = pix_mp->width;
+		q_data->height = pix_mp->height;
+		vxd_dec_apply_capture_fmt(ctx, q_data, &f);
 	}
 
 	*nplanes = q_data->fmt->num_planes;
@@ -1583,6 +1613,100 @@ static int vxd_dec_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	return ret;
 }
 
+/*
+ * Apply a CAPTURE format: picture buffer layout and output configuration (submitted to the core when the
+ * stream exists). Used by S_FMT(CAPTURE) and by queue_setup when userspace never set the CAPTURE format
+ * (GStreamer's v4l2h264dec only reads it with G_FMT, which the stateful decoder API allows).
+ */
+static void vxd_dec_apply_capture_fmt(struct vxd_dec_ctx *ctx, struct vxd_dec_q_data *q_data,
+				      struct v4l2_format *f)
+{
+	struct v4l2_pix_format_mplane *pix_mp = &f->fmt.pix_mp;
+	struct vxd_dec_fmt *fmt;
+	unsigned char i = 0, j = 0;
+
+	fmt = find_format(f, IMG_DEC_FMT_TYPE_CAPTURE);
+	for (i = 0; i < pix_mp->num_planes; i++) {
+		pix_mp->plane_fmt[i].sizeimage =
+			get_sizeimage(ctx->width_orig,
+				ctx->height_orig, fmt, i);
+	}
+	q_data->fmt = fmt;
+	for (i = 0; i < q_data->fmt->num_planes; i++) {
+		q_data->size_image[i] =
+			get_sizeimage(get_stride(pix_mp->width, q_data->fmt),
+				      ctx->height, q_data->fmt, i);
+	}
+
+	ctx->str_opcfg.pixel_info.pixfmt = q_data->fmt->pixfmt;
+	ctx->str_opcfg.pixel_info.chroma_interleave = q_data->fmt->interleave;
+	ctx->str_opcfg.pixel_info.chroma_fmt = TRUE;
+	ctx->str_opcfg.pixel_info.chroma_fmt_idc = q_data->fmt->idc;
+
+	if (q_data->fmt->pixfmt == IMG_PIXFMT_420PL12YUV10_MSB ||
+	    q_data->fmt->pixfmt == IMG_PIXFMT_422PL12YUV10_MSB) {
+		ctx->str_opcfg.pixel_info.mem_pkg = PIXEL_BIT10_MSB_MP;
+		ctx->str_opcfg.pixel_info.bitdepth_y = 10;
+		ctx->str_opcfg.pixel_info.bitdepth_c = 10;
+	} else {
+		ctx->str_opcfg.pixel_info.mem_pkg = PIXEL_BIT8_MP;
+		ctx->str_opcfg.pixel_info.bitdepth_y = 8;
+		ctx->str_opcfg.pixel_info.bitdepth_c = 8;
+	}
+
+	ctx->str_opcfg.force_oold = FALSE;
+
+	ctx->pict_bufcfg.coded_width = pix_mp->width;
+	ctx->pict_bufcfg.coded_height = pix_mp->height;
+	ctx->pict_bufcfg.pixel_fmt = q_data->fmt->pixfmt;
+	for (i = 0; i < pix_mp->num_planes; i++) {
+		q_data->bytesperline[i] = get_stride(q_data->width, q_data->fmt);
+		if (q_data->bytesperline[i] <
+			pix_mp->plane_fmt[0].bytesperline)
+			q_data->bytesperline[i] =
+				ALIGN(pix_mp->plane_fmt[0].bytesperline, HW_ALIGN);
+		pix_mp->plane_fmt[0].bytesperline =
+			q_data->bytesperline[i];
+		ctx->pict_bufcfg.stride[i] = q_data->bytesperline[i];
+	}
+	for (j = i; j < IMG_MAX_NUM_PLANES; j++) {
+		if ((i - 1) < 0)
+			i++;
+		ctx->pict_bufcfg.stride[j] =
+			q_data->bytesperline[i - 1];
+	}
+	ctx->pict_bufcfg.stride_alignment = HW_ALIGN;
+	ctx->pict_bufcfg.byte_interleave = FALSE;
+	for (i = 0; i < pix_mp->num_planes; i++) {
+		unsigned int plane_size =
+			get_sizeimage(ctx->pict_bufcfg.stride[i],
+				      ctx->pict_bufcfg.coded_height,
+				      q_data->fmt, i);
+		ctx->pict_bufcfg.buf_size += ALIGN(plane_size, PAGE_SIZE);
+		ctx->pict_bufcfg.plane_size[i] = plane_size;
+	}
+	if (q_data->fmt->pixfmt == 86031 ||
+	    q_data->fmt->pixfmt == 81935) {
+		/* Handle the v4l2 multi-planar formats */
+		ctx->str_opcfg.pixel_info.num_planes = 3;
+		ctx->pict_bufcfg.packed = FALSE;
+		for (i = 0; i < pix_mp->num_planes; i++) {
+			ctx->pict_bufcfg.chroma_offset[i] =
+				ALIGN(pix_mp->plane_fmt[i].sizeimage, PAGE_SIZE);
+			ctx->pict_bufcfg.chroma_offset[i] +=
+				(i ? ctx->pict_bufcfg.chroma_offset[i - 1] : 0);
+		}
+	} else {
+		/* IMG Decoders support only multi-planar formats */
+		ctx->str_opcfg.pixel_info.num_planes = 2;
+		ctx->pict_bufcfg.packed = TRUE;
+		ctx->pict_bufcfg.chroma_offset[0] = 0;
+		ctx->pict_bufcfg.chroma_offset[1] = 0;
+	}
+
+	vxd_dec_submit_opconfig(ctx);
+}
+
 static int vxd_dec_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct v4l2_pix_format_mplane *pix_mp;
@@ -1591,10 +1715,8 @@ static int vxd_dec_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	struct device *dev = vxd_dev->v4l2_dev.dev;
 	struct vxd_dec_q_data *q_data;
 	struct vb2_queue *vq;
-	struct vxd_dec_fmt *fmt;
 
 	int ret = 0;
-	unsigned char i = 0, j = 0;
 
 	pix_mp = &f->fmt.pix_mp;
 
@@ -1683,86 +1805,7 @@ static int vxd_dec_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 			return -EBUSY;
 		}
 	} else {
-		fmt = find_format(f, IMG_DEC_FMT_TYPE_CAPTURE);
-		for (i = 0; i < pix_mp->num_planes; i++) {
-			pix_mp->plane_fmt[i].sizeimage =
-				get_sizeimage(ctx->width_orig,
-					ctx->height_orig, fmt, i);
-		}
-		q_data->fmt = fmt;
-		for (i = 0; i < q_data->fmt->num_planes; i++) {
-			q_data->size_image[i] =
-				get_sizeimage(get_stride(pix_mp->width, q_data->fmt),
-					      ctx->height, q_data->fmt, i);
-		}
-
-		ctx->str_opcfg.pixel_info.pixfmt = q_data->fmt->pixfmt;
-		ctx->str_opcfg.pixel_info.chroma_interleave = q_data->fmt->interleave;
-		ctx->str_opcfg.pixel_info.chroma_fmt = TRUE;
-		ctx->str_opcfg.pixel_info.chroma_fmt_idc = q_data->fmt->idc;
-
-		if (q_data->fmt->pixfmt == IMG_PIXFMT_420PL12YUV10_MSB ||
-		    q_data->fmt->pixfmt == IMG_PIXFMT_422PL12YUV10_MSB) {
-			ctx->str_opcfg.pixel_info.mem_pkg = PIXEL_BIT10_MSB_MP;
-			ctx->str_opcfg.pixel_info.bitdepth_y = 10;
-			ctx->str_opcfg.pixel_info.bitdepth_c = 10;
-		} else {
-			ctx->str_opcfg.pixel_info.mem_pkg = PIXEL_BIT8_MP;
-			ctx->str_opcfg.pixel_info.bitdepth_y = 8;
-			ctx->str_opcfg.pixel_info.bitdepth_c = 8;
-		}
-
-		ctx->str_opcfg.force_oold = FALSE;
-
-		ctx->pict_bufcfg.coded_width = pix_mp->width;
-		ctx->pict_bufcfg.coded_height = pix_mp->height;
-		ctx->pict_bufcfg.pixel_fmt = q_data->fmt->pixfmt;
-		for (i = 0; i < pix_mp->num_planes; i++) {
-			q_data->bytesperline[i] = get_stride(q_data->width, q_data->fmt);
-			if (q_data->bytesperline[i] <
-				pix_mp->plane_fmt[0].bytesperline)
-				q_data->bytesperline[i] =
-					ALIGN(pix_mp->plane_fmt[0].bytesperline, HW_ALIGN);
-			pix_mp->plane_fmt[0].bytesperline =
-				q_data->bytesperline[i];
-			ctx->pict_bufcfg.stride[i] = q_data->bytesperline[i];
-		}
-		for (j = i; j < IMG_MAX_NUM_PLANES; j++) {
-			if ((i - 1) < 0)
-				i++;
-			ctx->pict_bufcfg.stride[j] =
-				q_data->bytesperline[i - 1];
-		}
-		ctx->pict_bufcfg.stride_alignment = HW_ALIGN;
-		ctx->pict_bufcfg.byte_interleave = FALSE;
-		for (i = 0; i < pix_mp->num_planes; i++) {
-			unsigned int plane_size =
-				get_sizeimage(ctx->pict_bufcfg.stride[i],
-					      ctx->pict_bufcfg.coded_height,
-					      q_data->fmt, i);
-			ctx->pict_bufcfg.buf_size += ALIGN(plane_size, PAGE_SIZE);
-			ctx->pict_bufcfg.plane_size[i] = plane_size;
-		}
-		if (q_data->fmt->pixfmt == 86031 ||
-		    q_data->fmt->pixfmt == 81935) {
-			/* Handle the v4l2 multi-planar formats */
-			ctx->str_opcfg.pixel_info.num_planes = 3;
-			ctx->pict_bufcfg.packed = FALSE;
-			for (i = 0; i < pix_mp->num_planes; i++) {
-				ctx->pict_bufcfg.chroma_offset[i] =
-					ALIGN(pix_mp->plane_fmt[i].sizeimage, PAGE_SIZE);
-				ctx->pict_bufcfg.chroma_offset[i] +=
-					(i ? ctx->pict_bufcfg.chroma_offset[i - 1] : 0);
-			}
-		} else {
-			/* IMG Decoders support only multi-planar formats */
-			ctx->str_opcfg.pixel_info.num_planes = 2;
-			ctx->pict_bufcfg.packed = TRUE;
-			ctx->pict_bufcfg.chroma_offset[0] = 0;
-			ctx->pict_bufcfg.chroma_offset[1] = 0;
-		}
-
-		vxd_dec_submit_opconfig(ctx);
+		vxd_dec_apply_capture_fmt(ctx, q_data, f);
 	}
 
 	return ret;
