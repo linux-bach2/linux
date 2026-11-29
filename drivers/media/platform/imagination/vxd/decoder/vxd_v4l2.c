@@ -683,6 +683,7 @@ static int vxd_dec_submit_opconfig(struct vxd_dec_ctx *ctx)
 
 static unsigned int get_sizeimage(int w, int h, struct vxd_dec_fmt *fmt, int plane);
 static unsigned int get_stride(int w, struct vxd_dec_fmt *fmt);
+static int vxd_get_header_info(void *priv);
 static void vxd_dec_apply_capture_fmt(struct vxd_dec_ctx *ctx, struct vxd_dec_q_data *q_data,
 				      struct v4l2_format *f);
 
@@ -725,6 +726,8 @@ static int vxd_dec_queue_setup(struct vb2_queue *vq,
 		struct v4l2_format f = { .type = vq->type };
 		struct v4l2_pix_format_mplane *pix_mp = &f.fmt.pix_mp;
 
+		/* as S_FMT(CAPTURE): parse the sequence header of the first queued bitstream buffer */
+		vxd_get_header_info(ctx);
 		pix_mp->pixelformat = q_data->fmt->fourcc;
 		pix_mp->width = ctx->width;
 		pix_mp->height = ctx->height;
