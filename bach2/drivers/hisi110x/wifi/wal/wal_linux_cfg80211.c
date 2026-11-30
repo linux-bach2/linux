@@ -4437,7 +4437,14 @@ OAL_STATIC oal_int32 wal_cfg80211_get_station(oal_wiphy_stru        *pst_wiphy,
         /* Õý³£½áÊø  */
         wal_cfg80211_fill_station_info(pst_sta_info, &pst_hmac_vap->station_info);
 /*lint -e571*/
-        OAM_WARNING_LOG1(0, OAM_SF_CFG, "{wal_cfg80211_get_station::rssi %d.}",  pst_hmac_vap->station_info.signal);
+        {   /* bach2: the viewer polls RSSI at 1 Hz; log at most once per 60 s */
+            static unsigned long ul_rssi_log_jiffies;
+            if (time_after(jiffies, ul_rssi_log_jiffies + 60 * HZ) || !ul_rssi_log_jiffies)
+            {
+                ul_rssi_log_jiffies = jiffies ? jiffies : 1;
+                OAM_WARNING_LOG1(0, OAM_SF_CFG, "{wal_cfg80211_get_station::rssi %d.}",  pst_hmac_vap->station_info.signal);
+            }
+        }
 /*lint +e571*/
         return OAL_SUCC;
     }
