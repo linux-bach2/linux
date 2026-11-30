@@ -129,7 +129,7 @@
 			clocks = <&stub_clock HI6250_CLK_STUB_CLUSTER1>;
 			operating-points-v2 = <&cluster1_opp>;
 			#cooling-cells = <2>;
-			dynamic-power-coefficient = <550>;
+			dynamic-power-coefficient = <140>;
 		};
 
 		cpu5: cpu@101 {
