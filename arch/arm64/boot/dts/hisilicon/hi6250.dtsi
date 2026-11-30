@@ -72,7 +72,7 @@
 			enable-method = "psci";
 			next-level-cache = <&CACHE0_L2>;
 			cpu-idle-states = <&CPU_SLEEP_0 &CLUSTER_SLEEP_0>;
-			/* capacity-dmips-mhz = <592>; */
+			capacity-dmips-mhz = <911>;
 			clocks = <&stub_clock HI6250_CLK_STUB_CLUSTER0>;
 			operating-points-v2 = <&cluster0_opp>;
 			#cooling-cells = <2>;
@@ -86,7 +86,7 @@
 			enable-method = "psci";
 			next-level-cache = <&CACHE0_L2>;
 			cpu-idle-states = <&CPU_SLEEP_0 &CLUSTER_SLEEP_0>;
-			/* capacity-dmips-mhz = <592>; */
+			capacity-dmips-mhz = <911>;
 			clocks = <&stub_clock HI6250_CLK_STUB_CLUSTER0>;
 			operating-points-v2 = <&cluster0_opp>;
 			#cooling-cells = <2>;
@@ -99,7 +99,7 @@
 			enable-method = "psci";
 			next-level-cache = <&CACHE0_L2>;
 			cpu-idle-states = <&CPU_SLEEP_0 &CLUSTER_SLEEP_0>;
-			/* capacity-dmips-mhz = <592>; */
+			capacity-dmips-mhz = <911>;
 			clocks = <&stub_clock HI6250_CLK_STUB_CLUSTER0>;
 			operating-points-v2 = <&cluster0_opp>;
 			#cooling-cells = <2>;
@@ -112,7 +112,7 @@
 			enable-method = "psci";
 			next-level-cache = <&CACHE0_L2>;
 			cpu-idle-states = <&CPU_SLEEP_0 &CLUSTER_SLEEP_0>;
-			/* capacity-dmips-mhz = <592>; */
+			capacity-dmips-mhz = <911>;
 			clocks = <&stub_clock HI6250_CLK_STUB_CLUSTER0>;
 			operating-points-v2 = <&cluster0_opp>;
 			#cooling-cells = <2>;
@@ -125,7 +125,7 @@
 			enable-method = "psci";
 			next-level-cache = <&CACHE1_L2>;
 			cpu-idle-states = <&CPU_SLEEP_1 &CLUSTER_SLEEP_1>;
-			/* capacity-dmips-mhz = <1024>; */
+			capacity-dmips-mhz = <1024>;
 			clocks = <&stub_clock HI6250_CLK_STUB_CLUSTER1>;
 			operating-points-v2 = <&cluster1_opp>;
 			#cooling-cells = <2>;
@@ -139,7 +139,7 @@
 			enable-method = "psci";
 			next-level-cache = <&CACHE1_L2>;
 			cpu-idle-states = <&CPU_SLEEP_1 &CLUSTER_SLEEP_1>;
-			/* capacity-dmips-mhz = <1024>; */
+			capacity-dmips-mhz = <1024>;
 			clocks = <&stub_clock HI6250_CLK_STUB_CLUSTER1>;
 			operating-points-v2 = <&cluster1_opp>;
 			#cooling-cells = <2>;
@@ -152,7 +152,7 @@
 			enable-method = "psci";
 			next-level-cache = <&CACHE1_L2>;
 			cpu-idle-states = <&CPU_SLEEP_1 &CLUSTER_SLEEP_1>;
-			/* capacity-dmips-mhz = <1024>; */
+			capacity-dmips-mhz = <1024>;
 			clocks = <&stub_clock HI6250_CLK_STUB_CLUSTER1>;
 			operating-points-v2 = <&cluster1_opp>;
 			#cooling-cells = <2>;
@@ -165,7 +165,7 @@
 			enable-method = "psci";
 			next-level-cache = <&CACHE1_L2>;
 			cpu-idle-states = <&CPU_SLEEP_1 &CLUSTER_SLEEP_1>;
-			/* capacity-dmips-mhz = <1024>; */
+			capacity-dmips-mhz = <1024>;
 			clocks = <&stub_clock HI6250_CLK_STUB_CLUSTER1>;
 			operating-points-v2 = <&cluster1_opp>;
 			#cooling-cells = <2>;
