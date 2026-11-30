@@ -28,6 +28,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/hwspinlock.h>
 #include <linux/pm_runtime.h>
+#include <linux/ratelimit.h>
 #include <sound/core.h>
 #include <sound/dmaengine_pcm.h>
 #include <sound/pcm.h>
@@ -62,6 +63,19 @@ module_param(coherent_buf, bool, 0444);
  */
 static bool planar = true;
 module_param(planar, bool, 0444);
+/*
+ * Production log hygiene: the capture IRQ-timing checks fired 1.5-3k lines per 30 min (bursts at stream start) and every
+ * PCM open ran a 25-sample progress trace. The timing errors are now rate limited (1 burst of 5 per 10 s) and always
+ * counted (module parameters irq_chan_err / irq_time_err, read-only); the bring-up progress trace is opt-in (trace=1).
+ */
+static bool trace;
+module_param(trace, bool, 0644);
+MODULE_PARM_DESC(trace, "1: log the 25-sample BACH2ML pcm progress trace at every stream start (bring-up)");
+static unsigned int irq_chan_err;
+module_param(irq_chan_err, uint, 0444);
+static unsigned int irq_time_err;
+module_param(irq_time_err, uint, 0444);
+static DEFINE_RATELIMIT_STATE(b2_irq_rs, 10 * HZ, 5);
 MODULE_PARM_DESC(coherent_buf, "1: ring+LLI from dma_alloc_coherent; 0: vendor fixed hifi_data buffers");
 #define BACH2_LLI_AREA	1024	/* PCM_PORTS_NUM * DMA_LLI_NUM * 32 B, as HI3XXX_PCM_DMA_LLI_*_SIZE */
 static struct {
@@ -519,7 +533,9 @@ static int hi3xxx_intr_dmac_check_channel_irq(struct hi3xxx_asp_dmac_runtime_dat
 		irqIntervalMs = (currIrqTimeNs - prtd->preIrqTimeNs)/1000000;
 		prtd->preIrqTimeNs = currIrqTimeNs;
 		if (irqIntervalMs > 2) {
-			pr_warn("[%s:%d] dma channel irq error interval %d ms\n", __FUNCTION__, __LINE__,  irqIntervalMs);
+			irq_chan_err++;
+			if (__ratelimit(&b2_irq_rs))
+				pr_warn("[%s:%d] dma channel irq error interval %d ms (total %u)\n", __FUNCTION__, __LINE__,  irqIntervalMs, irq_chan_err);
 			return -EFAULT;
 		}
 	}
@@ -646,7 +662,9 @@ static int hi3xxx_intr_dmac_handle(unsigned short int_type, unsigned long para, 
 
 	spin_lock(&prtd->lock);
 	if (0 > hi3xxx_intr_dmac_check(prtd, intervalNormalMs, dma_channel)) {
-		pr_err("[%s:%d][%s] IRQ_TIME_ERROR! dma_channel: %d\n", __FUNCTION__, __LINE__, log_tag, dma_channel);
+		irq_time_err++;
+		if (__ratelimit(&b2_irq_rs))
+			pr_err("[%s:%d][%s] IRQ_TIME_ERROR! dma_channel: %d (total %u)\n", __FUNCTION__, __LINE__, log_tag, dma_channel, irq_time_err);
 		spin_unlock(&prtd->lock);
 		return -EFAULT;
 	}
@@ -1157,7 +1175,7 @@ static int b2_trigger(struct snd_soc_component *c, struct snd_pcm_substream *s, 
 	int r = hi3xxx_asp_dmac_trigger(s, cmd);
 
 	pr_crit("BACH2ML: AUD: pcm op trigger cmd=%d rc=%d\n", cmd, r);
-	if (!r && cmd == SNDRV_PCM_TRIGGER_START) {
+	if (!r && cmd == SNDRV_PCM_TRIGGER_START && trace) {
 		b2_trace_n = 0;
 		WRITE_ONCE(b2_trace_ss, s);
 		schedule_delayed_work(&b2_trace_work, msecs_to_jiffies(B2_TRACE_MS));
