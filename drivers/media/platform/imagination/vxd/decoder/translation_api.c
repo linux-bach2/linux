@@ -943,6 +943,19 @@ static void translation_pvdec_setup_commands(unsigned int *pic_cmds,
 	codec_mode = REGIO_READ_FIELD(pic_cmds[VDECFW_CMD_OPERATING_MODE],
 				      MSVDX_CMDS, OPERATING_MODE, CODEC_MODE);
 
+	/*
+	 * The Hi6250 2016 firmware does not take the intra and aux-line buffer base
+	 * addresses from the VDEC_EXT command: like the Huawei D5500_DRM host driver
+	 * (translation_PvdecSetupCommands) the host has to program them through
+	 * rendec chunks, or the pixel pipe uses address 0 (UNTESTED hypothesis H1).
+	 */
+	if (codec_mode != CODEC_MODE_JPEG)
+		/* chunk with intra buffer base address at 0x018 */
+		fill_rendec_chunk(6, pic_cmds, ctrl_allocbuf, ctrl_allocsize,
+				  vdmc_cmd_offset,
+				  MSVDX_CMDS_INTRA_BUFFER_BASE_ADDRESS_OFFSET,
+				  VDECFW_CMD_INTRA_BUFFER_BASE_ADDRESS);
+
 	if (codec_mode != CODEC_MODE_H264)
 		/* chunk with cache settings at 0x01C */
 		/*
@@ -973,6 +986,12 @@ static void translation_pvdec_setup_commands(unsigned int *pic_cmds,
 			  vdmc_cmd_offset,
 			  MSVDX_CMDS_ALTERNATIVE_OUTPUT_CONTROL_OFFSET,
 			  VDECFW_CMD_ALTERNATIVE_OUTPUT_CONTROL);
+
+	/* chunk with aux line buffer base address at 0x1EC */
+	fill_rendec_chunk(6, pic_cmds, ctrl_allocbuf, ctrl_allocsize,
+			  vdmc_cmd_offset,
+			  MSVDX_CMDS_AUX_LINE_BUFFER_BASE_ADDRESS_OFFSET,
+			  VDECFW_CMD_AUX_LINE_BUFFER_BASE_ADDRESS);
 
 	/* scaling chunks */
 	if (pic_cmds[VDECFW_CMD_SCALED_DISPLAY_SIZE]) {
