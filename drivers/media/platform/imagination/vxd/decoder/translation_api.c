@@ -1521,6 +1521,31 @@ int translation_ctrl_alloc_prepare(struct vdec_str_configdata *pstr_config_data,
 	vxd_set_reconpictcmds(str_unit, pstr_config_data, &picture->op_config, core_props,
 			      &buffers, pict_cmds);
 
+	/* MF-22 diagnostic (log only): every device address the picture commands carry */
+	pr_info("VXDADDR: pict recon Y=%08x C=%08x C2=%08x errY=%08x errC=%08x intra=%08x/%08x aux=%08x opmode=%08x\n",
+		pict_cmds[VDECFW_CMD_LUMA_RECONSTRUCTED_PICTURE_BASE_ADDRESS],
+		pict_cmds[VDECFW_CMD_CHROMA_RECONSTRUCTED_PICTURE_BASE_ADDRESS],
+		pict_cmds[VDECFW_CMD_CHROMA2_RECONSTRUCTED_PICTURE_BASE_ADDRESS],
+		pict_cmds[VDECFW_CMD_LUMA_ERROR_PICTURE_BASE_ADDRESS],
+		pict_cmds[VDECFW_CMD_CHROMA_ERROR_PICTURE_BASE_ADDRESS],
+		pict_cmds[VDECFW_CMD_INTRA_BUFFER_BASE_ADDRESS],
+		pict_cmds[VDECFW_CMD_INTRA_BUFFER_PLANE_SIZE],
+		pict_cmds[VDECFW_CMD_AUX_LINE_BUFFER_BASE_ADDRESS],
+		pict_cmds[VDECFW_CMD_OPERATING_MODE]);
+	pr_info("VXDADDR: recon pict_buf dev_virt=%08x size=%u buff_id=%u planeoff=%u/%u/%u stride=%u/%u intra_buf=%p(%08x,%u) aux_buf=%p(%08x,%u)\n",
+		buffers.recon_pict->pict_buf ? buffers.recon_pict->pict_buf->ddbuf_info.dev_virt : 0xdead0000,
+		buffers.recon_pict->pict_buf ? buffers.recon_pict->pict_buf->ddbuf_info.buf_size : 0,
+		buffers.recon_pict->pict_buf ? buffers.recon_pict->pict_buf->ddbuf_info.buff_id : 0,
+		buffers.recon_pict->rend_info.plane_info[0].offset,
+		buffers.recon_pict->rend_info.plane_info[1].offset,
+		buffers.recon_pict->rend_info.plane_info[2].offset,
+		buffers.recon_pict->rend_info.plane_info[0].stride,
+		buffers.recon_pict->rend_info.plane_info[1].stride,
+		buffers.intra_bufinfo, buffers.intra_bufinfo ? buffers.intra_bufinfo->dev_virt : 0,
+		buffers.intra_bufinfo ? buffers.intra_bufinfo->buf_size : 0,
+		buffers.auxline_bufinfo, buffers.auxline_bufinfo ? buffers.auxline_bufinfo->dev_virt : 0,
+		buffers.auxline_bufinfo ? buffers.auxline_bufinfo->buf_size : 0);
+
 	/* Alternative Picture Configuration */
 	if (dec_pict->alt_pict) {
 		dec_pict->twopass = picture->op_config.force_oold;
@@ -1649,6 +1674,22 @@ int translation_ctrl_alloc_prepare(struct vdec_str_configdata *pstr_config_data,
 		dec_pict->genc_bufs = picture->pict_res_int->seq_resint->genc_buffers;
 	}
 #endif
+	/* MF-22 diagnostic: VDEC_EXT command as handed to the firmware */
+	pr_info("VXDADDR: vdec_ext hdr=%08x/%u save=%08x load=%08x bufctrl=%08x seq=%08x pps=%08x pps2=%08x lastY=%08x lastC=%08x errY=%08x errC=%08x intra=%08x aux=%08x c2=%08x altY=%08x altC=%08x flags=%02x\n",
+		vdec_ext->hdr_addr, vdec_ext->hdr_size, vdec_ext->ctx_save_addr,
+		vdec_ext->ctx_load_addr, vdec_ext->buf_ctrl_addr, vdec_ext->seq_addr,
+		vdec_ext->pps_addr, vdec_ext->pps_2addr, vdec_ext->last_luma_recon,
+		vdec_ext->last_chroma_recon, vdec_ext->luma_err_base, vdec_ext->chroma_err_base,
+		vdec_ext->intra_buf_base_addr, vdec_ext->aux_line_buffer_base_addr,
+		vdec_ext->chroma2reconstructed_addr, vdec_ext->luma_alt_addr, vdec_ext->chroma_alt_addr,
+		*((unsigned char *)vdec_ext + sizeof(*vdec_ext) - 4));
+	{
+		unsigned int w, n = ((unsigned long)cmd_buf - ctrl_alloc) / sizeof(unsigned int);
+
+		for (w = 0; w < n && w < 96; w++)
+			pr_info("VXDADDR: ctrl_alloc[%u]=%08x\n", w, ((unsigned int *)ctrl_alloc)[w]);
+	}
+
 	/* Finally mark end of commands */
 	*(cmd_buf++) = CMD_COMPLETION;
 

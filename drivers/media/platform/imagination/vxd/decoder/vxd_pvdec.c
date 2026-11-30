@@ -886,12 +886,13 @@ static void pvdec_check_mmu_requests(void __iomem *reg_base,
 				     unsigned int mmu_checks,
 				     unsigned int max_attempts)
 {
-	unsigned int reg, i, checks = 0;
+	unsigned int reg, i, checks = 0, last_tag = 0, last_rw = 0;
 
 	for (i = 0; i < max_attempts; i++) {
 		reg = VXD_RD_REG(reg_base,
 				 IMG_VIDEO_BUS4_MMU, MMU_MEM_REQ);
 		reg = VXD_RD_REG_FIELD(reg, IMG_VIDEO_BUS4_MMU, MMU_MEM_REQ, TAG_OUTSTANDING);
+		last_tag = reg;
 		if (reg) {
 			udelay(vxd_plat_poll_udelay);
 			continue;
@@ -901,6 +902,7 @@ static void pvdec_check_mmu_requests(void __iomem *reg_base,
 		reg = VXD_RD_REG(reg_base, IMG_VIDEO_BUS4_MMU, MMU_MEM_EXT_OUTSTANDING);
 		reg = VXD_RD_REG_FIELD(reg, IMG_VIDEO_BUS4_MMU, MMU_MEM_EXT_OUTSTANDING,
 				       READ_WORDS);
+		last_rw = reg;
 		if (!reg) {
 			checks++;
 			if (checks == mmu_checks)
@@ -911,7 +913,8 @@ static void pvdec_check_mmu_requests(void __iomem *reg_base,
 	}
 
 	if (checks != mmu_checks)
-		pr_warn("Checking for MMU outstanding requests failed!\n");
+		pr_warn("Checking for MMU outstanding requests failed! (VXDADDR: want %u good polls, got %u of %u attempts, last tag_outstanding=%u read_words=%u)\n",
+			mmu_checks, checks, max_attempts, last_tag, last_rw);
 }
 
 static int pvdec_reset(void __iomem *reg_base, unsigned char skip_pipe_clocks)
@@ -1732,6 +1735,8 @@ int vxd_pvdec_check_irq(const void *dev, void __iomem *reg_base, unsigned int ir
 			(requestor & (0x8)) ? "vdeb" : "unknown source",
 			(type) ? "reading" : "writing", addr);
 
+		dev_err(dev, "VXDADDR: MMU fault raw status0=%08x status1=%08x req_id=%02x pf_n_rw=%u secure=%u\n",
+			status0, status1, requestor, reason, secure);
 		if (secure)
 			dev_err(dev, "%s: MMU security policy violation detected!", __func__);
 
