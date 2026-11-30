@@ -54,6 +54,22 @@
 
 #define HI6250_HOST_DRV_DEFAULT		0x4		/* 40 ohm */
 
+/*
+ * Runtime DMA switch, read at probe (so it works as a kernel command-line parameter,
+ * sdhci_hi6250.dma=N, and across an unbind/bind of ff390000.mmc after writing
+ * /sys/module/sdhci_hi6250/parameters/dma):
+ *  -1 follow the DT: hisilicon,no-dma = PIO, otherwise ADMA (default)
+ *   0 PIO, 1 SDMA (single segment), 2 ADMA2 32-bit
+ * It only chooses how data moves; the request filter is not involved.
+ */
+#define HI6250_DMA_PIO		0
+#define HI6250_DMA_SDMA		1
+#define HI6250_DMA_ADMA		2
+static int dma = -1;
+module_param(dma, int, 0644);
+MODULE_PARM_DESC(dma, "eMMC data path: -1 per DT (default), 0 PIO, 1 SDMA, 2 ADMA");
+static const char * const hi6250_dma_names[] = { "PIO", "SDMA", "ADMA" };
+
 struct hi6250_sdhci {
 	struct clk *clk_ahb;
 	u32 host_drv;
@@ -456,7 +472,7 @@ static int hi6250_sdhci_probe(struct platform_device *pdev)
 	struct hi6250_sdhci *priv;
 	unsigned long xin_rate;
 	u32 drv[2];
-	int ret;
+	int ret, dma_mode;
 
 	host = sdhci_pltfm_init(pdev, &hi6250_sdhci_pdata, sizeof(*priv));
 	if (IS_ERR(host))
@@ -511,12 +527,26 @@ static int hi6250_sdhci_probe(struct platform_device *pdev)
 		sdhci_writel(host, sdhci_readl(host, HI6250_CORE_CFG1) & ~HI6250_CORE_CFG1_64BIT,
 			     HI6250_CORE_CFG1);
 	}
-	if (of_property_read_bool(dev->of_node, "hisilicon,no-dma"))
+	dma_mode = dma;
+	if (dma_mode < 0)
+		dma_mode = of_property_read_bool(dev->of_node, "hisilicon,no-dma") ?
+			   HI6250_DMA_PIO : HI6250_DMA_ADMA;
+	else if (dma_mode > HI6250_DMA_ADMA) {
+		dev_warn(dev, "dma=%d out of range, using PIO\n", dma);
+		dma_mode = HI6250_DMA_PIO;
+	}
+	if (dma_mode == HI6250_DMA_PIO)
 		host->quirks |= SDHCI_QUIRK_BROKEN_DMA | SDHCI_QUIRK_BROKEN_ADMA;
+	else if (dma_mode == HI6250_DMA_SDMA)
+		host->quirks |= SDHCI_QUIRK_BROKEN_ADMA;
 
 	ret = sdhci_setup_host(host);
 	if (ret)
 		return ret;
+	dev_info(dev, "DMA: requested %s (dma=%d, DT no-dma=%d), controller uses %s, max_segs %u max_req_size %u\n",
+		 hi6250_dma_names[dma_mode], dma, of_property_read_bool(dev->of_node, "hisilicon,no-dma"),
+		 (host->flags & SDHCI_USE_ADMA) ? "ADMA" : (host->flags & SDHCI_USE_SDMA) ? "SDMA" : "PIO",
+		 host->mmc->max_segs, host->mmc->max_req_size);
 
 	host->mmc->caps &= ~(MMC_CAP_UHS | MMC_CAP_1_8V_DDR | MMC_CAP_1_2V_DDR | MMC_CAP_3_3V_DDR |
 			     MMC_CAP_HW_RESET);
