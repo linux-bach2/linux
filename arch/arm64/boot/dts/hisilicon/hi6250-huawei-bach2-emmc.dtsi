@@ -34,8 +34,10 @@
 			no-sdio;
 			no-1-8-v;
 			hisilicon,drv-strength = <4 4>;
-			/* stage 1: PIO only, one variable less; ADMA32 is the next single change */
-			hisilicon,no-dma;
+			/*
+			 * DMA (ADMA2 32-bit; RAM is below 3 GiB, no IOMMU) is the default. To fall back to PIO without
+			 * a rebuild use sdhci_hi6250.dma=0, or restore the property hisilicon,no-dma.
+			 */
 			status = "okay";
 		};
 	};
