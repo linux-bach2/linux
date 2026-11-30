@@ -23,7 +23,7 @@ oal_module_symbol(g_dft_head);
 #define KERN_PRINT  (BIT0)
 #define BUFF_PRINT  (BIT1)
 
-OAL_STATIC oal_uint32 dft_print_mask = (KERN_PRINT | BUFF_PRINT);
+OAL_STATIC oal_uint32 dft_print_mask = BUFF_PRINT;	/* bach2: KERN_PRINT made every key_info read (wifi-soak, every ~6 s) dump 9+ lines to the log; echo 3 > /sys/module/plat/parameters/dft_print_mask restores it */
 module_param(dft_print_mask, uint, S_IRUGO | S_IWUSR);
 OAL_STATIC oal_int32 oal_dft_dump_key_info(char* buf,oal_int32 key_type, oal_uint32 print_tag)
 {
