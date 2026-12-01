@@ -750,8 +750,20 @@ int mmu_free_mem(void *mmustr_hndl, struct vidio_ddbufinfo *ddbuf_info)
 	vxd = ctx->dev;
 
 	tmp_result = vxd_unmap_buffer(vxd, ctx, ddbuf_info->kmstr_id, ddbuf_info->buff_id);
-	if (tmp_result != IMG_SUCCESS)
+	if (tmp_result != IMG_SUCCESS) {
 		result = tmp_result;
+		/*
+		 * bach2: an internal buffer stays mapped from mmu_alloc() to here. "Not mapped" means
+		 * it was freed already (a second free of the same resource): freeing the device range
+		 * and the buffer id again would hit whatever reuses them now (2026-12-01 oops: the id
+		 * belonged to an imported buffer). Keep the leak, not the double free.
+		 */
+		if (ddbuf_info->is_internal && tmp_result == -EINVAL) {
+			dev_err(vxd->dev, "%s: internal buffer %u not mapped: already freed, not freeing again\n",
+				__func__, ddbuf_info->buff_id);
+			return result;
+		}
+	}
 
 	/*
 	 * Unmapping the memory mapped to the device - done

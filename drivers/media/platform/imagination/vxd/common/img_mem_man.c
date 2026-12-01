@@ -451,6 +451,20 @@ void img_mem_free(struct mem_ctx *ctx, int buff_id)
 		return;
 	}
 
+	/*
+	 * An imported buffer (no heap: vb2 memory mapped for the device) is released with
+	 * img_mem_free_bufid() by its owner. Getting here with one means the caller's id is stale
+	 * (its own buffer was freed already and the id reused): freeing it through the heap path
+	 * dereferenced the NULL heap and oopsed. Refuse, loudly.
+	 */
+	if (!buffer->heap) {
+		dev_err(mem_man->dev, "%s: buffer id %d is an imported buffer, not freed (stale id?)\n",
+			__func__, buff_id);
+		WARN_ON_ONCE(1);
+		mutex_unlock(mem_man->mutex);
+		return;
+	}
+
 	_img_mem_free(buffer);
 
 	mutex_unlock(mem_man->mutex);
@@ -471,6 +485,20 @@ void img_mem_free_bufid(struct mem_ctx *ctx, int buff_id)
 			__func__, buff_id);
 		mutex_unlock(mem_man->mutex);
 		return;
+	}
+
+	/* a mapping left behind would keep pointing at the freed buffer: drop it first */
+	while (!list_empty(&buffer->mappings)) {
+		struct mmu_ctx_mapping *map;
+
+		map = list_first_entry(&buffer->mappings,
+				       struct mmu_ctx_mapping, buffer_entry);
+		dev_warn(mem_man->dev, "%s: found mapping for buffer %d (size %lu)\n",
+			 __func__, map->buffer->id, map->buffer->actual_size);
+
+		_img_mmu_unmap(map);
+
+		kfree(map);
 	}
 
 	idr_remove(ctx->buffers, buffer->id);
@@ -1006,7 +1034,12 @@ int img_mmu_unmap(struct mmu_ctx *mmu_ctx, struct mem_ctx *mem_ctx,
 		struct mmu_ctx_mapping *m;
 
 		m = list_entry(lst, struct mmu_ctx_mapping, mmu_ctx_entry);
-		if (m->buffer->id == buff_id) {
+		/*
+		 * Buffer ids are per mem_ctx, and an MMU context also maps the device-wide buffers
+		 * (firmware, rendec, PTD table: vxd->mem_ctx) whose ids collide with the stream's own:
+		 * match the owner too, or the wrong buffer is unmapped.
+		 */
+		if (m->buffer->id == buff_id && m->buffer->mem_ctx == mem_ctx) {
 			mapping = m;
 			break;
 		}
