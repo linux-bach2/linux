@@ -583,9 +583,12 @@ static void stream_worker(void *work)
 	dev_dbg(vxd->dev, "%s: got work for ctx %p\n", __func__, ctx);
 #endif
 
-	mutex_lock_nested(ctx->mutex, SUBCLASS_VXD_CORE);
-	/* don't let this run while device_run is still executing */
+	/*
+	 * don't let this run while device_run is still executing. Same order as device_run
+	 * (mutex2, then mutex): the reverse order can deadlock against it (ABBA).
+	 */
 	mutex_lock(ctx->mutex2);
+	mutex_lock_nested(ctx->mutex, SUBCLASS_VXD_CORE);
 
 	/*
 	 * items_done is filled by the IRQ thread under vxd->mutex, which this worker must not take

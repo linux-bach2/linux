@@ -1080,6 +1080,8 @@ static int vxd_dec_start_streaming(struct vb2_queue *vq, unsigned int count)
 	return 0;
 }
 
+static void vxd_dec_quiesce(struct vxd_dev *vxd, struct vxd_dec_ctx *ctx, const char *who);
+
 static void vxd_dec_stop_streaming(struct vb2_queue *vq)
 {
 	struct vxd_dec_ctx *ctx = vb2_get_drv_priv(vq);
@@ -1097,6 +1099,15 @@ static void vxd_dec_stop_streaming(struct vb2_queue *vq)
 		vxd_dec_return_all_buffers(ctx, vq, VB2_BUF_STATE_ERROR);
 		return;
 	}
+
+	/*
+	 * bach2: userspace stops as soon as it sees the LAST buffer, which stream_worker signals from
+	 * inside the response of the final picture, before it returns that picture's resources: wait
+	 * for the worker before stopping/flushing the stream it is still editing. (Never from
+	 * release: the stream is gone and ctx->cb cleared there, and vxd->mutex is held.)
+	 */
+	if (ctx->cb)
+		vxd_dec_quiesce(ctx->dev, ctx, __func__);
 
 	if (ctx->core_streaming) {
 		core_stream_stop(ctx->res_str_id);
@@ -1355,6 +1366,23 @@ static bool vxd_dec_stream_busy(struct vxd_dev *vxd, struct vxd_dec_ctx *ctx)
 	return busy;
 }
 
+/*
+ * bach2: let the firmware finish what it holds of this stream (bounded: 500 ms) and wait until
+ * stream_worker has run every response, so the caller can stop/flush/destroy the stream without
+ * the worker editing the same decoder lists at the same time.
+ */
+static void vxd_dec_quiesce(struct vxd_dev *vxd, struct vxd_dec_ctx *ctx, const char *who)
+{
+	int i;
+
+	for (i = 0; i < 50 && vxd_dec_stream_busy(vxd, ctx); i++)
+		msleep(10);
+	if (i == 50)
+		dev_warn(vxd->dev, "%s: stream %u still busy after 500 ms, going on\n", who, ctx->stream.id);
+	if (ctx->work)
+		flush_work(ctx->work);
+}
+
 static int vxd_dec_release(struct file *file)
 {
 	struct vxd_dev *vxd = video_drvdata(file);
@@ -1391,13 +1419,7 @@ static int vxd_dec_release(struct file *file)
 	 * "img_mmu_unmap: buffer id 14 not found" (2026-12-01 19:07, short gst-launch decodes).
 	 * Give the firmware a bounded time to finish, let the worker drain, then stop listening.
 	 */
-	for (i = 0; i < 50 && vxd_dec_stream_busy(vxd, ctx); i++)
-		msleep(10);
-	if (i == 50)
-		dev_warn(vxd->dev, "%s: stream %u still busy after 500 ms, tearing down\n",
-			 __func__, ctx->stream.id);
-	if (ctx->work)
-		flush_work(ctx->work);
+	vxd_dec_quiesce(vxd, ctx, __func__);
 	mutex_lock_nested(ctx->mutex, SUBCLASS_VXD_CORE);
 	ctx->cb = NULL;	/* late responses: stream_worker frees the items, nothing else */
 	mutex_unlock(ctx->mutex);
