@@ -4330,6 +4330,17 @@ static int decoder_picture_decoded(struct dec_str_ctx *dec_str_ctx,
 #ifdef DEBUG_DECODER_DRIVER
 		pr_info("EOS reached\n");
 #endif
+		/*
+		 * End of stream: output the pictures the DPB still holds for reordering
+		 * (B-frames) before signalling the end, otherwise they are never displayed
+		 * and the capture queue ends early. Only once nothing is still decoding.
+		 */
+		if (!ctx->num_decoding) {
+			int fret = decoder_stream_flush(dec_str_ctx, FALSE);
+
+			if (fret != IMG_SUCCESS)
+				pr_warn("vxd-dec: EOS DPB flush failed %d\n", fret);
+		}
 		ret = dec_str_ctx->str_processed_cb((void *)dec_str_ctx->usr_int_data,
 				VXD_CB_STR_END, NULL);
 		VDEC_ASSERT(ret == IMG_SUCCESS);
