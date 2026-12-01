@@ -649,7 +649,8 @@ static int vxd_stream_cut_locked(struct vxd_dev *vxd, unsigned int str_id, bool 
 	if (vxd->hw_on && (inflight || force_off)) {
 		cancel_delayed_work(vxd->dwork);
 		vxd_make_hw_off_locked(vxd, FALSE);
-		list_splice_init(&vxd->msgs, &vxd->pend);
+		/* oldest first: msgs is kept newest-first (list_move at send) */
+		vxd_rewind_msgs_locked(vxd);
 	}
 
 	list_for_each_entry_safe(item, tmp, &vxd->pend, list)

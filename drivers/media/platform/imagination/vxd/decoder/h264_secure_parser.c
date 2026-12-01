@@ -2829,8 +2829,11 @@ static int bspp_h264_unit_parser(void *swsr_context, struct bspp_unit_data *unit
 			nal_unit_type == H264_NALTYPE_SUBSET_SPS) {
 			/* if mvc disabled do nothing */
 		} else {
-			/* Should not have any other type of unclassified data. */
-			pr_err("unclassified data detected!\n");
+			/*
+			 * Should not have any other type of unclassified data. bach2: SEI and the like
+			 * land here (x264 clips: one per clip; cameras: possibly every frame): debug only.
+			 */
+			pr_debug("vxd-dec: unclassified NAL type %d ignored\n", nal_unit_type);
 		}
 		break;
 

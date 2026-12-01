@@ -453,6 +453,8 @@ static void return_worker(void *work)
 	default:
 		break;
 	}
+	/* last use of ctx: release() waits for this count before it frees the context */
+	atomic_dec(&ctx->ret_pending);
 	kfree(res->work);
 	kfree(res);
 }
@@ -540,6 +542,7 @@ static void vxd_return_resource(void *ctx_handle, enum vxd_cb_type type,
 		if (!res->work)
 			return;
 
+		atomic_inc(&ctx->ret_pending);
 		/* this is done because the v4l2 spec says can't call m2m_done from */
 		/* device_run,  this callback could come from device_run */
 		schedule_work(res->work);
@@ -655,10 +658,12 @@ static void vxd_return_resource(void *ctx_handle, enum vxd_cb_type type,
 			res->type = type;
 			res->buf_map_id = buf_map_id;
 			init_work(&res->work, return_worker, HWA_DECODER);
-			if (res->work)
+			if (res->work) {
+				atomic_inc(&ctx->ret_pending);
 				schedule_work(res->work);
-			else
+			} else {
 				kfree(res);
+			}
 		}
 		break;
 	default:
@@ -1460,6 +1465,15 @@ static int vxd_dec_release(struct file *file)
 	mutex_unlock(ctx->mutex);
 	if (ctx->work)
 		flush_work(ctx->work);
+	/*
+	 * The responses already handled may have queued return_worker items (job finish of a
+	 * decoded or failed picture) on the system workqueue; they use ctx, which is freed below.
+	 */
+	for (i = 0; i < 400 && atomic_read(&ctx->ret_pending); i++)
+		msleep(5);
+	if (atomic_read(&ctx->ret_pending))
+		dev_warn(vxd->dev, "%s: %d return work item(s) still pending after 2 s\n",
+			 __func__, atomic_read(&ctx->ret_pending));
 
 	/*
 	 * The core is stopped and quiet for this stream: a job that is still marked running will

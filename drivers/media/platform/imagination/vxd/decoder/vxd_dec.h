@@ -436,6 +436,7 @@ struct vxd_dec_ctx {
 	unsigned char core_streaming;
 	unsigned char aborting;
 	unsigned char closing;	/* bach2: release in progress: device_run must not start a job */
+	atomic_t ret_pending;	/* bach2: return_worker items scheduled and not yet run (they use the ctx) */
 	unsigned char eos;
 	unsigned char stop_initiated;
 	unsigned char flag_last;
