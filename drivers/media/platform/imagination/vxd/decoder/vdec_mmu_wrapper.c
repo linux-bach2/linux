@@ -458,7 +458,7 @@ static int mmu_alloc(void *devmem_ctx_hndl,
 	if (result != IMG_SUCCESS)
 		goto error_map_dev;
 
-	pr_info("VXDADDR: mmu_alloc heap=%d str=%u buf=%u dev_virt=%08x size=%u\n",
+	vxd_addr_log("VXDADDR: mmu_alloc heap=%d str=%u buf=%u dev_virt=%08x size=%u\n",
 		heap_id, ddbuf_info->kmstr_id, ddbuf_info->buff_id,
 		ddbuf_info->dev_virt, ddbuf_info->buf_size);
 
@@ -617,7 +617,7 @@ int mmu_stream_map_ext_sg(void *mmu_str_hndl,
 	if (result != IMG_SUCCESS)
 		goto error_map_dev;
 
-	pr_info("VXDADDR: map_ext_sg heap=%d str=%u buf=%u dev_virt=%08x size=%u rc=%d\n",
+	vxd_addr_log("VXDADDR: map_ext_sg heap=%d str=%u buf=%u dev_virt=%08x size=%u rc=%d\n",
 		heap_id, ddbuf_info->kmstr_id, ddbuf_info->buff_id,
 		ddbuf_info->dev_virt, ddbuf_info->buf_size, result);
 
@@ -718,7 +718,7 @@ int mmu_stream_map_ext(void *mmu_str_hndl,
 	if (result != IMG_SUCCESS)
 		return result;
 
-	pr_info("VXDADDR: map_ext heap=%d str=%u buf=%u dev_virt=%08x size=%u\n",
+	vxd_addr_log("VXDADDR: map_ext heap=%d str=%u buf=%u dev_virt=%08x size=%u\n",
 		heap_id, ddbuf_info->kmstr_id, ddbuf_info->buff_id,
 		ddbuf_info->dev_virt, ddbuf_info->buf_size);
 

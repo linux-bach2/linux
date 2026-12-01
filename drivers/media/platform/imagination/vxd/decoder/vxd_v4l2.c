@@ -68,6 +68,11 @@
 #define V4L2_CID_VXD_SET_IMG_BUFS (V4L2_CID_USER_BASE + 0x1003)
 #define V4L2_CID_VXD_SET_SPEC_BUFS (V4L2_CID_USER_BASE + 0x1004)
 
+/* VXDADDR device-address diagnostics (vdec_defs.h vxd_addr_log): off by default, 0644 for live debugging */
+bool vxd_addrlog;
+module_param_named(addrlog, vxd_addrlog, bool, 0644);
+MODULE_PARM_DESC(addrlog, "log every device address a decode job programs (VXDADDR lines, ~20 per picture)");
+
 #ifdef ERROR_RECOVERY_SIMULATION
 /* This code should be execute only in debug flag */
 /*

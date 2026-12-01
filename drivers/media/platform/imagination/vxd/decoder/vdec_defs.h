@@ -552,4 +552,13 @@ struct vdec_jpeg_pict_hdr_info {
 };
 #endif
 
+/*
+ * bach2: the VXDADDR device-address diagnostics (MF-22, patch 0214) print about 20 lines per decoded
+ * picture: 400 lines/s at 20 fps would flood the console and wrap the log ring in minutes. They are
+ * printed only when the parameter vxd_dec.addrlog is set (/sys/module/vxd_dec/parameters/addrlog).
+ */
+extern bool vxd_addrlog;
+#define vxd_addr_log(fmt, ...) \
+	do { if (unlikely(vxd_addrlog)) pr_info(fmt, ##__VA_ARGS__); } while (0)
+
 #endif

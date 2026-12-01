@@ -1541,7 +1541,7 @@ int translation_ctrl_alloc_prepare(struct vdec_str_configdata *pstr_config_data,
 			      &buffers, pict_cmds);
 
 	/* MF-22 diagnostic (log only): every device address the picture commands carry */
-	pr_info("VXDADDR: pict recon Y=%08x C=%08x C2=%08x errY=%08x errC=%08x intra=%08x/%08x aux=%08x opmode=%08x\n",
+	vxd_addr_log("VXDADDR: pict recon Y=%08x C=%08x C2=%08x errY=%08x errC=%08x intra=%08x/%08x aux=%08x opmode=%08x\n",
 		pict_cmds[VDECFW_CMD_LUMA_RECONSTRUCTED_PICTURE_BASE_ADDRESS],
 		pict_cmds[VDECFW_CMD_CHROMA_RECONSTRUCTED_PICTURE_BASE_ADDRESS],
 		pict_cmds[VDECFW_CMD_CHROMA2_RECONSTRUCTED_PICTURE_BASE_ADDRESS],
@@ -1551,7 +1551,7 @@ int translation_ctrl_alloc_prepare(struct vdec_str_configdata *pstr_config_data,
 		pict_cmds[VDECFW_CMD_INTRA_BUFFER_PLANE_SIZE],
 		pict_cmds[VDECFW_CMD_AUX_LINE_BUFFER_BASE_ADDRESS],
 		pict_cmds[VDECFW_CMD_OPERATING_MODE]);
-	pr_info("VXDADDR: recon pict_buf dev_virt=%08x size=%u buff_id=%u planeoff=%u/%u/%u stride=%u/%u intra_buf=%p(%08x,%u) aux_buf=%p(%08x,%u)\n",
+	vxd_addr_log("VXDADDR: recon pict_buf dev_virt=%08x size=%u buff_id=%u planeoff=%u/%u/%u stride=%u/%u intra_buf=%p(%08x,%u) aux_buf=%p(%08x,%u)\n",
 		buffers.recon_pict->pict_buf ? buffers.recon_pict->pict_buf->ddbuf_info.dev_virt : 0xdead0000,
 		buffers.recon_pict->pict_buf ? buffers.recon_pict->pict_buf->ddbuf_info.buf_size : 0,
 		buffers.recon_pict->pict_buf ? buffers.recon_pict->pict_buf->ddbuf_info.buff_id : 0,
@@ -1694,7 +1694,7 @@ int translation_ctrl_alloc_prepare(struct vdec_str_configdata *pstr_config_data,
 	}
 #endif
 	/* MF-22 diagnostic: VDEC_EXT command as handed to the firmware */
-	pr_info("VXDADDR: vdec_ext hdr=%08x/%u save=%08x load=%08x bufctrl=%08x seq=%08x pps=%08x pps2=%08x lastY=%08x lastC=%08x errY=%08x errC=%08x intra=%08x aux=%08x c2=%08x altY=%08x altC=%08x flags=%02x\n",
+	vxd_addr_log("VXDADDR: vdec_ext hdr=%08x/%u save=%08x load=%08x bufctrl=%08x seq=%08x pps=%08x pps2=%08x lastY=%08x lastC=%08x errY=%08x errC=%08x intra=%08x aux=%08x c2=%08x altY=%08x altC=%08x flags=%02x\n",
 		vdec_ext->hdr_addr, vdec_ext->hdr_size, vdec_ext->ctx_save_addr,
 		vdec_ext->ctx_load_addr, vdec_ext->buf_ctrl_addr, vdec_ext->seq_addr,
 		vdec_ext->pps_addr, vdec_ext->pps_2addr, vdec_ext->last_luma_recon,
@@ -1706,7 +1706,7 @@ int translation_ctrl_alloc_prepare(struct vdec_str_configdata *pstr_config_data,
 		unsigned int w, n = ((unsigned long)cmd_buf - ctrl_alloc) / sizeof(unsigned int);
 
 		for (w = 0; w < n && w < 96; w++)
-			pr_info("VXDADDR: ctrl_alloc[%u]=%08x\n", w, ((unsigned int *)ctrl_alloc)[w]);
+			vxd_addr_log("VXDADDR: ctrl_alloc[%u]=%08x\n", w, ((unsigned int *)ctrl_alloc)[w]);
 	}
 
 	/* Finally mark end of commands */
