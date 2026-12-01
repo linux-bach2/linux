@@ -914,4 +914,41 @@
 	memory-region-names = "pool", "boot";
 	status = "okay";
 };
+
+/*
+ * On-die temperature sensors (proposed 0082 driver hi6250_tsens, built in by bach2_defconfig;
+ * docs/mainline-cpufreq-thermal.md sections 8-10). Read like stock hisi_tsens: SMC 0xc5009900 to
+ * BL31, x1 = stock register number (stock tsens@0: 0 = cluster0 cpu0-3, 1 = cluster1 cpu4-7,
+ * 2 = GPU; the cluster mapping is verified live, T1b), raw code mapped linearly from adc start
+ * 0x74 = -40 degC to end 0x39a = 125 degC. 0240 alone: zones without trips and without polling,
+ * so a read of a zone's temp is the only effect.
+ */
+/ {
+	tsens: thermal-sensor {
+		compatible = "hisilicon,hi6250-tsensor-smc";
+		hisilicon,adc-start = <0x74>;
+		hisilicon,adc-end = <0x39a>;
+		#thermal-sensor-cells = <1>;
+	};
+
+	thermal-zones {
+		little-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <0>;
+			thermal-sensors = <&tsens 0>;
+		};
+
+		big-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <0>;
+			thermal-sensors = <&tsens 1>;
+		};
+
+		gpu-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <0>;
+			thermal-sensors = <&tsens 2>;
+		};
+	};
+};
 #include "hi6250-huawei-bach2-emmc.dtsi"
