@@ -642,6 +642,8 @@ static int vxd_stream_cut_locked(struct vxd_dev *vxd, unsigned int str_id, bool 
 	struct vxd_item *item, *tmp;
 	int inflight = 0;
 
+	lockdep_assert_held(vxd->mutex);
+
 	list_for_each_entry(item, &vxd->msgs, list)
 		if (item->stream_id == str_id)
 			inflight++;
@@ -1614,6 +1616,20 @@ int vxd_send_msg(struct vxd_dec_ctx *ctx, struct vxd_fw_msg *msg)
 	item->destroy = 0;
 
 	/*
+	 * Lock order (bach2, see vxd_dec.h): vxd->mutex is the video_device lock, so every non-queue
+	 * ioctl holds it and then takes ctx->mutex (VIDIOC_DECODER_CMD -> vxd_dec_cmd, S_FMT ->
+	 * vxd_map_buffer). Taking vxd->mutex here with ctx->mutex held was the reverse order: on
+	 * 2026-12-01 22:05 device_run (vxd_send_msg: ctx->mutex, waiting for vxd->mutex) and the drain
+	 * ioctl (vxd->mutex, waiting for ctx->mutex) deadlocked, with vxd_worker and QBUF stuck behind
+	 * them. ctx->mutex only guards the stream lookup above; the device-wide parts (PTD table,
+	 * pending queue, scheduling) are done under vxd->mutex alone. The stream cannot go away in
+	 * between: its only senders are its own device_run/stream paths, which release() excludes.
+	 */
+	mutex_unlock(ctx->mutex);
+	lockdep_assert_not_held(ctx->mutex);
+
+	mutex_lock(vxd->mutex);
+	/*
 	 * 2016 DDK firmware: a decode (PARSE) message names the stream PTD by reference. Put the
 	 * PTD into the table slot of the message's stream id and point the message at it.
 	 */
@@ -1622,9 +1638,9 @@ int vxd_send_msg(struct vxd_dec_ctx *ctx, struct vxd_fw_msg *msg)
 
 		if (!slot || slot >= VXD_PTD_TABLE_SIZE / sizeof(unsigned int)) {
 			dev_err(vxd->dev, "%s: bad stream id %u in decode message\n", __func__, slot);
+			mutex_unlock(vxd->mutex);
 			kfree(item);
-			ret = -EINVAL;
-			goto out_unlock;
+			return -EINVAL;
 		}
 		vxd->ptd_table[slot] = stream->ptd;
 		img_mem_sync_cpu_to_device(vxd_drv.mem_ctx, vxd->ptd_buf_id);
@@ -1633,11 +1649,7 @@ int vxd_send_msg(struct vxd_dec_ctx *ctx, struct vxd_fw_msg *msg)
 				  unsigned int *);
 	}
 
-	/*
-	 * vxd->pend is also walked and edited by the IRQ thread and the other streams under vxd->mutex
-	 * (this stream's ctx->mutex does not exclude them): add under vxd->mutex too.
-	 */
-	mutex_lock(vxd->mutex);
+	/* vxd->pend is walked and edited by the IRQ thread and every stream under vxd->mutex */
 	list_add_tail(&item->list, &vxd->pend);
 #ifdef DEBUG_DECODER_DRIVER
 	dev_dbg(vxd->dev,
@@ -1647,6 +1659,7 @@ int vxd_send_msg(struct vxd_dec_ctx *ctx, struct vxd_fw_msg *msg)
 
 	vxd_schedule_locked(vxd);
 	mutex_unlock(vxd->mutex);
+	return 0;
 
 out_unlock:
 	mutex_unlock(ctx->mutex);

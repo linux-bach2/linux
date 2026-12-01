@@ -368,6 +368,23 @@ typedef void (*decode_cb)(int res_str_id, unsigned int *msg, unsigned int msg_si
 			  unsigned int msg_flags);
 
 /*
+ * bach2 lock order (outermost first; never take an earlier lock while holding a later one):
+ *   vxd->mutex_queue  vb2 queue lock of every context (QBUF/DQBUF/STREAMON/STREAMOFF/REQBUFS)
+ *   ctx->mutex2       device_run (whole run), stream_worker (whole run), release (sets closing)
+ *   vxd->mutex        video_device lock (every non-queue ioctl: DECODER_CMD, S_FMT, ...), open,
+ *                     release (vxd_destroy_ctx), IRQ thread, vxd_worker, vxd_send_msg's scheduling,
+ *                     vxd_stream_cut, vxd_dec_stream_busy
+ *   ctx->mutex        stream lookup/maps (vxd_send_msg's first half, vxd_map/unmap_buffer),
+ *                     buf_queue, vxd_dec_cmd, get_header_info, stream_worker's callbacks
+ *   mem_man mutex, ctx->items_lock (spin), vxd->lock (spin)
+ * Waits count as acquisitions: STREAMOFF (mutex_queue) and release flush stream_worker (which takes
+ * mutex2 and ctx->mutex); release holds vxd->mutex while vxd_destroy_ctx flushes it, which is safe
+ * only because the context's own device_run is excluded by ctx->closing by then. The response
+ * path (stream_worker -> ctx->cb) must not send messages or map/unmap (it holds ctx->mutex).
+ * 2026-12-01 22:05: vxd_send_msg took vxd->mutex with ctx->mutex held while the drain ioctl held
+ * vxd->mutex and waited for ctx->mutex: device_run, vxd_worker, the ioctl and QBUF hung (0224).
+ */
+/*
  * struct vxd_dec_ctx - holds per stream data. Each playback has its own
  *                      vxd_dec_ctx
  *
