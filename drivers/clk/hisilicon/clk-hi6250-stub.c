@@ -54,6 +54,7 @@ struct hi6250_stub_clk {
 	unsigned int nr_freqs;
 	unsigned int cmd;
 	unsigned int msg[8];
+	unsigned long req_rate;	/* Hz, last rate handed to LPM3; 0 = none yet */
 };
 
 static struct regmap *sysctrl;
@@ -65,6 +66,18 @@ static unsigned long hi6250_stub_clk_recalc_rate(
 ) {
 	struct hi6250_stub_clk *stub_clk = to_stub_clk(hw);
 	unsigned int val, freq_id;
+
+	/*
+	 * LPM3 applies a request asynchronously, 0.4-1.6 ms (up to ~10 ms) after the mailbox write, but the clk core
+	 * recalcs right after .set_rate and caches the result. Reading SCBAKDATA4 there caches the OLD rate, so a
+	 * later request for that old rate hits the "rate == core->rate" early bail in clk_core_set_rate_nolock() and
+	 * is never sent: the cluster stays at the wrong OPP until schedutil asks for yet another rate (measured
+	 * 2026-12-01: 20 % of 165 ms CPU bursts on a little core ran at 480 MHz instead of 1709 MHz, 3.5x slower).
+	 * Like stock (hi3xxx_xfreq_clk_recalc_rate), report the last request for the CPU clusters and the GPU;
+	 * the SCBAKDATA4 index is only used before the first request. DDR (a "set minimum" vote) stays hardware.
+	 */
+	if (stub_clk->req_rate && stub_clk->id != HI6250_CLK_STUB_DDR)
+		return stub_clk->req_rate;
 
 	if (regmap_read(sysctrl, HI6250_STUB_CLOCK_BASE, &val))
 		return 0;
@@ -109,6 +122,7 @@ static int hi6250_stub_clk_set_rate(
 		return ret;
 	}
 	mbox_client_txdone(stub_clk_chan.mbox, 0);
+	stub_clk->req_rate = rate;
 
 	return 0;
 }
