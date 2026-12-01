@@ -252,6 +252,16 @@ config THERMAL_MMIO
 	  register or shared memory, is a potential candidate to work with this
 	  driver.
 
+config HI6250_TSENS_SMC
+	tristate "HiSilicon Hi6250 tsensor (secure monitor) driver"
+	depends on ARCH_HISI || COMPILE_TEST
+	depends on ARM64 && HAVE_ARM_SMCCC && OF && THERMAL_OF
+	help
+	  Read the Hi6250 (Kirin 659) on-die temperature sensors through the
+	  vendor BL31 call that the stock kernel uses (SMC 0xc5009900). Read-only.
+	  It binds to a "hisilicon,hi6250-tsensor-smc" DT node, or, as a module
+	  loaded with live=1, to a device it creates itself for a manual test.
+
 config HISI_THERMAL
 	tristate "Hisilicon thermal driver"
 	depends on ARCH_HISI || COMPILE_TEST
