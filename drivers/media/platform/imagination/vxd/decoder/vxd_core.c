@@ -251,7 +251,9 @@ static void vxd_report_item_locked(struct vxd_dev *vxd,
 		kfree(item);
 	} else {
 		item->msg.out_flags |= flags;
+		spin_lock(&stream->ctx->items_lock);
 		list_add_tail(&item->list, &stream->ctx->items_done);
+		spin_unlock(&stream->ctx->items_lock);
 #ifdef DEBUG_DECODER_DRIVER
 		dev_dbg(vxd->dev, "%s: waking %p\n", __func__, stream->ctx);
 
@@ -585,8 +587,19 @@ static void stream_worker(void *work)
 	/* don't let this run while device_run is still executing */
 	mutex_lock(ctx->mutex2);
 
-	while (!list_empty(&ctx->items_done)) {
-		item = list_first_entry(&ctx->items_done, struct vxd_item, list);
+	/*
+	 * items_done is filled by the IRQ thread under vxd->mutex, which this worker must not take
+	 * (vxd_destroy_ctx flushes it with vxd->mutex held): take each item off under items_lock
+	 * before handling it, so a concurrent add can never corrupt the list.
+	 */
+	for (;;) {
+		spin_lock(&ctx->items_lock);
+		item = list_first_entry_or_null(&ctx->items_done, struct vxd_item, list);
+		if (item)
+			list_del_init(&item->list);
+		spin_unlock(&ctx->items_lock);
+		if (!item)
+			break;
 
 		item->msg.out_flags &= VXD_FW_MSG_RD_FLAGS_MASK;
 
@@ -600,7 +613,6 @@ static void stream_worker(void *work)
 			ctx->cb(ctx->res_str_id, item->msg.payload,
 				item->msg.payload_size, item->msg.out_flags);
 
-		__list_del_entry(&item->list);
 		kfree(item);
 	}
 	mutex_unlock(ctx->mutex);
@@ -1024,7 +1036,9 @@ static void vxd_handle_single_msg_locked(struct vxd_dev *vxd,
 	dev_dbg(dev, "%s: adding to done list, item: %p, msg_size: %zu\n",
 		__func__, item, msg_size);
 #endif
+	spin_lock(&stream->ctx->items_lock);
 	list_add_tail(&item->list, &stream->ctx->items_done);
+	spin_unlock(&stream->ctx->items_lock);
 
 #ifdef DEBUG_DECODER_DRIVER
 	dev_info(dev, "%s: signaling worker for %p\n", __func__, stream->ctx);
@@ -1553,6 +1567,11 @@ int vxd_send_msg(struct vxd_dec_ctx *ctx, struct vxd_fw_msg *msg)
 				  unsigned int *);
 	}
 
+	/*
+	 * vxd->pend is also walked and edited by the IRQ thread and the other streams under vxd->mutex
+	 * (this stream's ctx->mutex does not exclude them): add under vxd->mutex too.
+	 */
+	mutex_lock(vxd->mutex);
 	list_add_tail(&item->list, &vxd->pend);
 #ifdef DEBUG_DECODER_DRIVER
 	dev_dbg(vxd->dev,
@@ -1560,7 +1579,6 @@ int vxd_send_msg(struct vxd_dec_ctx *ctx, struct vxd_fw_msg *msg)
 		__func__, item, stream->ptd, stream->id, item->msg.out_flags);
 #endif
 
-	mutex_lock(vxd->mutex);
 	vxd_schedule_locked(vxd);
 	mutex_unlock(vxd->mutex);
 
@@ -1718,9 +1736,9 @@ int vxd_unmap_buffer(struct vxd_dev *vxd, struct vxd_dec_ctx *ctx,
 	struct vxd_stream *stream;
 	int ret;
 
-	ret = mutex_lock_interruptible_nested(ctx->mutex, SUBCLASS_VXD_CORE);
-	if (ret)
-		return ret;
+	/* not interruptible: this runs from close(), also in a task exiting on SIGKILL (pending fatal signal) */
+	mutex_lock_nested(ctx->mutex, SUBCLASS_VXD_CORE);
+	ret = 0;
 
 	stream = idr_find(vxd->streams, str_id);
 	if (!stream) {

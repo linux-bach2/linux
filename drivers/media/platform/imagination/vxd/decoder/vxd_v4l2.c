@@ -30,6 +30,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/spinlock.h>
 #include <linux/printk.h>
+#include <linux/delay.h>
 #include <linux/mutex.h>
 
 #ifdef ERROR_RECOVERY_SIMULATION
@@ -1298,6 +1299,7 @@ static int vxd_dec_open(struct file *file)
 	mutex_init(ctx->mutex2);
 
 	INIT_LIST_HEAD(&ctx->items_done);
+	spin_lock_init(&ctx->items_lock);
 	INIT_LIST_HEAD(&ctx->reuse_queue);
 	INIT_LIST_HEAD(&ctx->return_queue);
 	INIT_LIST_HEAD(&ctx->out_buffers);
@@ -1323,6 +1325,34 @@ exit:
 	kfree(ctx);
 	mutex_unlock(vxd->mutex);
 	return ret;
+}
+
+/*
+ * bach2: does the firmware still hold (vxd->msgs, sent) or owe (vxd->pend, queued) a message of
+ * this stream, or has the IRQ thread handed one to stream_worker that it has not run yet?
+ */
+static bool vxd_dec_stream_busy(struct vxd_dev *vxd, struct vxd_dec_ctx *ctx)
+{
+	struct vxd_item *item;
+	bool busy = false;
+
+	mutex_lock_nested(vxd->mutex, SUBCLASS_BASE);
+	list_for_each_entry(item, &vxd->msgs, list)
+		if (item->stream_id == ctx->stream.id) {
+			busy = true;
+			break;
+		}
+	if (!busy)
+		list_for_each_entry(item, &vxd->pend, list)
+			if (item->stream_id == ctx->stream.id) {
+				busy = true;
+				break;
+			}
+	mutex_unlock(vxd->mutex);
+	spin_lock(&ctx->items_lock);
+	busy = busy || !list_empty(&ctx->items_done);
+	spin_unlock(&ctx->items_lock);
+	return busy;
 }
 
 static int vxd_dec_release(struct file *file)
@@ -1351,6 +1381,28 @@ static int vxd_dec_release(struct file *file)
 	 * the running one.
 	 */
 	v4l2_m2m_job_finish(vxd->m2m_dev, ctx->fh.m2m_ctx);
+
+	/*
+	 * The firmware may still owe responses for pictures of this stream, and stream_worker runs
+	 * them through ctx->cb into the decoder (picture done -> dec_res_picture_detach) without any
+	 * lock this function holds. Tearing the stream down below at the same time put a picture's
+	 * resources back twice / into a pool being destroyed: close() then oopsed in
+	 * decres_fnbuf_info_destructor -> mmu_free_mem -> _img_mem_free (NULL heap) after
+	 * "img_mmu_unmap: buffer id 14 not found" (2026-12-01 19:07, short gst-launch decodes).
+	 * Give the firmware a bounded time to finish, let the worker drain, then stop listening.
+	 */
+	for (i = 0; i < 50 && vxd_dec_stream_busy(vxd, ctx); i++)
+		msleep(10);
+	if (i == 50)
+		dev_warn(vxd->dev, "%s: stream %u still busy after 500 ms, tearing down\n",
+			 __func__, ctx->stream.id);
+	if (ctx->work)
+		flush_work(ctx->work);
+	mutex_lock_nested(ctx->mutex, SUBCLASS_VXD_CORE);
+	ctx->cb = NULL;	/* late responses: stream_worker frees the items, nothing else */
+	mutex_unlock(ctx->mutex);
+	if (ctx->work)
+		flush_work(ctx->work);
 
 	list_for_each(list, &ctx->out_buffers) {
 		buf = list_entry(list, struct vxd_buffer, list);

@@ -414,6 +414,7 @@ struct vxd_dec_ctx {
 	struct mmu_ctx *mmu_ctx;
 	unsigned int ptd;
 	struct list_head items_done;
+	spinlock_t items_lock;	/* items_done: filled by the IRQ thread (vxd->mutex), emptied by stream_worker */
 	unsigned int width;
 	unsigned int height;
 	unsigned int width_orig;

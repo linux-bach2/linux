@@ -409,7 +409,7 @@ static struct core_err_recovery_frame_info err_recovery_frame_info[VDEC_STD_MAX 
 static void core_fw_response_cb(int res_str_id, unsigned int *msg, unsigned int msg_size,
 				unsigned int msg_flags)
 {
-	struct core_stream_context *core_str_ctx;
+	struct core_stream_context *core_str_ctx = NULL;
 	int ret;
 
 	/* extract core_str_ctx and dec_core_ctx from res_str_id */
@@ -418,8 +418,11 @@ static void core_fw_response_cb(int res_str_id, unsigned int *msg, unsigned int 
 	/* Get access to stream context.. */
 	ret = rman_get_resource(res_str_id, VDECDD_STREAM_TYPE_ID, (void **)&core_str_ctx, NULL);
 	VDEC_ASSERT(ret == IMG_SUCCESS);
-	if (ret != IMG_SUCCESS)
+	if (ret != IMG_SUCCESS || !core_str_ctx || !core_str_ctx->dd_str_ctx) {
+		/* the stream is gone (a response that arrived after it was destroyed): drop it */
 		pr_err("could not extract core_str_context\n");
+		return;
+	}
 
 	ret = decoder_service_firmware_response(core_str_ctx->dd_str_ctx->dec_ctx,
 						msg, msg_size, msg_flags);
