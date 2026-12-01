@@ -1048,6 +1048,24 @@ static void vxd_dec_return_all_buffers(struct vxd_dec_ctx *ctx,
 		v4l2_m2m_buf_done(vb, state);
 		spin_unlock_irqrestore(ctx->dev->lock, (unsigned long)flags);
 	}
+
+	/*
+	 * bach2: buffers the driver took off the m2m queues (a picture being decoded, the capture
+	 * buffers a stream holds) are owned by the driver too. Callers reach this only once the core
+	 * no longer works on the stream (quiesced or cut, or the stream destroyed): hand every one of
+	 * them back now, or vb2 warns ("stop_streaming operation is leaving buffer N in active
+	 * state") and frees buffers the driver still lists.
+	 */
+	{
+		unsigned int i;
+
+		for (i = 0; i < q->max_num_buffers; i++) {
+			struct vb2_buffer *b = vb2_get_buffer(q, i);
+
+			if (b && b->state == VB2_BUF_STATE_ACTIVE)
+				vb2_buffer_done(b, state);
+		}
+	}
 }
 
 static int vxd_dec_start_streaming(struct vb2_queue *vq, unsigned int count)
@@ -1101,19 +1119,22 @@ static void vxd_dec_stop_streaming(struct vb2_queue *vq)
 	}
 
 	/*
-	 * bach2: userspace stops as soon as it sees the LAST buffer, which stream_worker signals from
-	 * inside the response of the final picture, before it returns that picture's resources: wait
-	 * for the worker before stopping/flushing the stream it is still editing. (Never from
-	 * release: the stream is gone and ctx->cb cleared there, and vxd->mutex is held.)
+	 * bach2: stop feeding the core, then wait until it has finished (or been cut from) every
+	 * picture of this stream and the worker has run their responses (userspace stops as soon as
+	 * it sees the LAST buffer, which the worker signals from inside the final picture's response,
+	 * before it returns that picture's resources); only then flush and hand the buffers back:
+	 * nothing may be returned, unmapped or freed while the core can still write it. Never from
+	 * release (the stream is gone and ctx->cb cleared there, and vxd->mutex is held).
 	 */
-	if (ctx->cb)
-		vxd_dec_quiesce(ctx->dev, ctx, __func__);
-
 	if (ctx->core_streaming) {
 		core_stream_stop(ctx->res_str_id);
 		ctx->core_streaming = FALSE;
+		if (ctx->cb)
+			vxd_dec_quiesce(ctx->dev, ctx, __func__);
 
 		core_stream_flush(ctx->res_str_id, TRUE);
+	} else if (ctx->cb) {
+		vxd_dec_quiesce(ctx->dev, ctx, __func__);
 	}
 	/* unmap all the output and capture plane buffers */
 	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
@@ -1377,8 +1398,12 @@ static void vxd_dec_quiesce(struct vxd_dev *vxd, struct vxd_dec_ctx *ctx, const 
 
 	for (i = 0; i < 50 && vxd_dec_stream_busy(vxd, ctx); i++)
 		msleep(10);
-	if (i == 50)
-		dev_warn(vxd->dev, "%s: stream %u still busy after 500 ms, going on\n", who, ctx->stream.id);
+	if (i == 50) {
+		/* stuck: cut the stream out of the core (its items dropped, the core stopped if one
+		 * is in flight) so nothing writes its buffers after they are handed back */
+		dev_warn(vxd->dev, "%s: stream %u still busy after 500 ms: cutting it\n", who, ctx->stream.id);
+		vxd_stream_cut(vxd, ctx);
+	}
 	if (ctx->work)
 		flush_work(ctx->work);
 }
@@ -1397,18 +1422,27 @@ static int vxd_dec_release(struct file *file)
 	struct vxd_mapping *mapping = NULL;
 
 	s_q_data = &ctx->q_data[Q_DATA_SRC];
+
+	/*
+	 * bach2: no decode job may start or still run while the stream is torn down. device_run
+	 * runs from the m2m work, not from the closing task (a killed process closes while its
+	 * jobs go on): it parses into the sequence/PPS buffers freed below and submits pictures
+	 * through the MMU context destroyed below. It holds mutex2 while it runs: taking mutex2
+	 * waits for a running one, and the flag makes any later one finish its job at once.
+	 */
+	mutex_lock(ctx->mutex2);
+	ctx->closing = TRUE;
+	mutex_unlock(ctx->mutex2);
+
 	if (ctx->core_streaming) {
 		core_stream_stop(ctx->res_str_id);
 		ctx->core_streaming = FALSE;
-
-		core_stream_flush(ctx->res_str_id, TRUE);
+		/*
+		 * No core_stream_flush here: pictures may still be pending (a killed process), the
+		 * flush expects none (it warned), and core_stream_destroy below destroys the pending
+		 * and the decoded pictures anyway.
+		 */
 	}
-	/*
-	 * The core is stopped: a job that is still marked running will never complete, and
-	 * v4l2_m2m_ctx_release() below would wait for it forever. No-op when this context is not
-	 * the running one.
-	 */
-	v4l2_m2m_job_finish(vxd->m2m_dev, ctx->fh.m2m_ctx);
 
 	/*
 	 * The firmware may still owe responses for pictures of this stream, and stream_worker runs
@@ -1417,7 +1451,8 @@ static int vxd_dec_release(struct file *file)
 	 * resources back twice / into a pool being destroyed: close() then oopsed in
 	 * decres_fnbuf_info_destructor -> mmu_free_mem -> _img_mem_free (NULL heap) after
 	 * "img_mmu_unmap: buffer id 14 not found" (2026-12-01 19:07, short gst-launch decodes).
-	 * Give the firmware a bounded time to finish, let the worker drain, then stop listening.
+	 * Give the firmware a bounded time to finish (else cut the stream out of the core), let the
+	 * worker drain, then stop listening.
 	 */
 	vxd_dec_quiesce(vxd, ctx, __func__);
 	mutex_lock_nested(ctx->mutex, SUBCLASS_VXD_CORE);
@@ -1425,6 +1460,13 @@ static int vxd_dec_release(struct file *file)
 	mutex_unlock(ctx->mutex);
 	if (ctx->work)
 		flush_work(ctx->work);
+
+	/*
+	 * The core is stopped and quiet for this stream: a job that is still marked running will
+	 * never complete, and v4l2_m2m_ctx_release() below would wait for it forever. No-op when
+	 * this context is not the running one.
+	 */
+	v4l2_m2m_job_finish(vxd->m2m_dev, ctx->fh.m2m_ctx);
 
 	list_for_each(list, &ctx->out_buffers) {
 		buf = list_entry(list, struct vxd_buffer, list);
@@ -2064,6 +2106,16 @@ static void device_run(void *priv)
 	int i;
 
 	mutex_lock(ctx->mutex2);
+	/*
+	 * bach2: release() is tearing this context down (it set closing under mutex2): start
+	 * nothing. The buffers stay on the m2m queues and are returned by the queue release; finish
+	 * the job so the m2m core does not wait for it.
+	 */
+	if (ctx->closing || !ctx->core_streaming) {
+		mutex_unlock(ctx->mutex2);
+		v4l2_m2m_job_finish(vxd_dev->m2m_dev, ctx->fh.m2m_ctx);
+		return;
+	}
 	mutex_lock_nested(ctx->mutex, SUBCLASS_VXD_V4L2);
 	ctx->num_decoding++;
 
@@ -2208,7 +2260,7 @@ static int job_ready(void *priv)
 
 	if (v4l2_m2m_num_src_bufs_ready(ctx->fh.m2m_ctx) < 1 ||
 	    v4l2_m2m_num_dst_bufs_ready(ctx->fh.m2m_ctx) < 1 ||
-	    !ctx->core_streaming)
+	    !ctx->core_streaming || ctx->closing)
 		return 0;
 
 	return 1;

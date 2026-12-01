@@ -3191,10 +3191,16 @@ int core_stream_unmap_buf(unsigned int buf_map_id)
 		ddbuf_map_info->ddbuf_info.buf_size);
 #endif
 
-	/* Buffer should only be held by the client. */
-	VDEC_ASSERT(ddbuf_map_info->ddbuf_info.ref_count == 1);
-	if (ddbuf_map_info->ddbuf_info.ref_count != 1)
+	/*
+	 * Buffer should only be held by the client. bach2: at close() after a kill, pictures that
+	 * were never decoded still hold buffers; the core is cut from the stream by then and its
+	 * MMU/mem contexts take the mapping down. Refuse quietly (no WARN backtrace per buffer).
+	 */
+	if (ddbuf_map_info->ddbuf_info.ref_count != 1) {
+		pr_warn_ratelimited("vxd-dec: unmap of a buffer still held by the decoder (ref %u): left to the stream teardown\n",
+				    ddbuf_map_info->ddbuf_info.ref_count);
 		return IMG_ERROR_MEMORY_IN_USE;
+	}
 
 	ddbuf_map_info->ddbuf_info.ref_count = 0;
 	if (ddbuf_map_info->buf_type == VDEC_BUFTYPE_PICTURE) {
@@ -3260,10 +3266,16 @@ int core_stream_unmap_buf_sg(unsigned int buf_map_id)
 		ddbuf_map_info->ddbuf_info.buf_size);
 #endif
 
-	/* Buffer should only be held by the client. */
-	VDEC_ASSERT(ddbuf_map_info->ddbuf_info.ref_count == 1);
-	if (ddbuf_map_info->ddbuf_info.ref_count != 1)
+	/*
+	 * Buffer should only be held by the client. bach2: at close() after a kill, pictures that
+	 * were never decoded still hold buffers; the core is cut from the stream by then and its
+	 * MMU/mem contexts take the mapping down. Refuse quietly (no WARN backtrace per buffer).
+	 */
+	if (ddbuf_map_info->ddbuf_info.ref_count != 1) {
+		pr_warn_ratelimited("vxd-dec: unmap of a buffer still held by the decoder (ref %u): left to the stream teardown\n",
+				    ddbuf_map_info->ddbuf_info.ref_count);
 		return IMG_ERROR_MEMORY_IN_USE;
+	}
 
 	ddbuf_map_info->ddbuf_info.ref_count = 0;
 

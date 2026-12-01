@@ -539,6 +539,12 @@ static void vxd_schedule_locked(struct vxd_dev *vxd)
 
 		item = list_first_entry(&vxd->pend, struct vxd_item, list);
 		stream = idr_find(vxd->streams, item->stream_id);
+		if (!stream) {
+			/* bach2: the stream is gone: never boot the core in its freed page tables */
+			list_del(&item->list);
+			kfree(item);
+			continue;
+		}
 
 		ret = vxd_make_hw_on_locked(vxd, stream->ptd);
 		if (ret) {
@@ -620,6 +626,50 @@ static void stream_worker(void *work)
 	}
 	mutex_unlock(ctx->mutex);
 	mutex_unlock(ctx->mutex2);
+}
+
+/*
+ * bach2: make sure the core never touches a stream's memory again. Its queued items (vxd->pend)
+ * are dropped. When one of its items is in flight (vxd->msgs: sent, no reply yet), or when
+ * force_off (the firmware was booted in this stream's page tables), the core is stopped first:
+ * its DMA and the MTX must not run through page tables and buffers that are about to be freed.
+ * The other streams' in-flight items go back to the head of vxd->pend in order and are sent
+ * again once the core reboots in their context (as after suspend). Returns the number of this
+ * stream's items that were in flight. Call with vxd->mutex held.
+ */
+static int vxd_stream_cut_locked(struct vxd_dev *vxd, unsigned int str_id, bool force_off)
+{
+	struct vxd_item *item, *tmp;
+	int inflight = 0;
+
+	list_for_each_entry(item, &vxd->msgs, list)
+		if (item->stream_id == str_id)
+			inflight++;
+
+	if (vxd->hw_on && (inflight || force_off)) {
+		cancel_delayed_work(vxd->dwork);
+		vxd_make_hw_off_locked(vxd, FALSE);
+		list_splice_init(&vxd->msgs, &vxd->pend);
+	}
+
+	list_for_each_entry_safe(item, tmp, &vxd->pend, list)
+		if (item->stream_id == str_id) {
+			list_del(&item->list);
+			kfree(item);
+		}
+
+	return inflight;
+}
+
+/* bach2: vxd_stream_cut_locked() for a stream that stays open (STREAMOFF after a stuck decode) */
+void vxd_stream_cut(struct vxd_dev *vxd, struct vxd_dec_ctx *ctx)
+{
+	mutex_lock(vxd->mutex);
+	if (vxd_stream_cut_locked(vxd, ctx->stream.id, false))
+		dev_warn(vxd->dev, "%s: stream %u still had a picture in the core: core stopped\n",
+			 __func__, ctx->stream.id);
+	vxd_schedule_locked(vxd);
+	mutex_unlock(vxd->mutex);
 }
 
 int vxd_create_ctx(struct vxd_dev *vxd, struct vxd_dec_ctx *ctx)
@@ -718,18 +768,27 @@ out_destroy_ctx:
 
 void vxd_destroy_ctx(struct vxd_dev *vxd, struct vxd_dec_ctx *ctx)
 {
+	int inflight;
+
 	vxd->fw_refcnt--;
 
 	flush_work(ctx->work);
 
 	/*
 	 * The MTX MMU may still use this stream's page tables (it booted in them, or the last
-	 * decode switched to them). Stop the core before they are freed when this was the last
-	 * stream, or the boot context with nothing in flight; the next message reboots the
-	 * firmware in another stream's context.
+	 * decode switched to them), and a picture of this stream may still be in the core. The old
+	 * rule stopped the core only when this was the last stream, or the boot context with
+	 * nothing in flight: with other streams busy the core kept running in page tables freed
+	 * just below (2026-12-01 V4/V5 kills, later "write to read-only memory" in an unrelated
+	 * task). bach2: drop this stream's queued items and stop the core whenever this context
+	 * booted it or has a picture in it; the other streams' items are resent after a reboot in
+	 * their own context (vxd_schedule_locked below).
 	 */
-	if (vxd->hw_on && (vxd->fw_refcnt == 0 ||
-			   (ctx->ptd == vxd->boot_ptd && list_empty(&vxd->msgs))))
+	inflight = vxd_stream_cut_locked(vxd, ctx->stream.id, ctx->ptd == vxd->boot_ptd);
+	if (inflight)
+		dev_warn(vxd->dev, "%s: stream %u still had %d item(s) in the core: core stopped\n",
+			 __func__, ctx->stream.id, inflight);
+	if (vxd->hw_on && vxd->fw_refcnt == 0)
 		vxd_make_hw_off_locked(vxd, FALSE);
 
 	img_mmu_unmap(ctx->mmu_ctx, vxd->mem_ctx, vxd->ptd_buf_id);
@@ -747,6 +806,9 @@ void vxd_destroy_ctx(struct vxd_dev *vxd, struct vxd_dec_ctx *ctx)
 #endif
 		/* Poke the monitor to finally switch off the hw, when needed */
 		vxd_monitor_locked(vxd);
+	} else if (!list_empty(&vxd->pend)) {
+		/* the other streams' rewound items: reboot the core in their context */
+		vxd_schedule_locked(vxd);
 	}
 }
 

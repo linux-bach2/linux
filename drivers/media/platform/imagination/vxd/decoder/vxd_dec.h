@@ -435,6 +435,7 @@ struct vxd_dec_ctx {
 	unsigned char dst_streaming;
 	unsigned char core_streaming;
 	unsigned char aborting;
+	unsigned char closing;	/* bach2: release in progress: device_run must not start a job */
 	unsigned char eos;
 	unsigned char stop_initiated;
 	unsigned char flag_last;
@@ -494,6 +495,7 @@ int vxd_resume_dev(void *dev);
 
 int vxd_create_ctx(struct vxd_dev *vxd, struct vxd_dec_ctx *ctx);
 void vxd_destroy_ctx(struct vxd_dev *vxd, struct vxd_dec_ctx *ctx);
+void vxd_stream_cut(struct vxd_dev *vxd, struct vxd_dec_ctx *ctx);
 
 int vxd_map_buffer_sg(struct vxd_dev *vxd, struct vxd_dec_ctx *ctx,
 		      unsigned int str_id, unsigned int buff_id,
