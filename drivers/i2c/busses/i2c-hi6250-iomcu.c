@@ -25,12 +25,14 @@
  */
 
 #include <linux/bitops.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/mod_devicetable.h>
 #include <linux/mutex.h>
@@ -105,6 +107,9 @@ struct iomcu_shub {
 	struct i2c_adapter adap;
 	struct mutex xfer_lock;	/* one request in flight */
 	spinlock_t rx_lock;	/* mailbox 4 drain + the fields below */
+	struct completion mini_done;
+	struct completion reply_done;
+	bool has_irq;
 
 	/* request in flight (rx_lock) */
 	bool want, done;
@@ -173,6 +178,8 @@ static bool iomcu_rx_one(struct iomcu_shub *s)
 
 	if (b[0] == TAG_SYS && b[1] == CMD_SYS_STATUSCHANGE && len >= PKT_HDR_LEN + 2) {
 		s->fw_status = get_unaligned_le16(b + PKT_HDR_LEN);
+		if (s->fw_status == ST_MINSYSREADY)
+			complete(&s->mini_done);
 		return true;
 	}
 	if (s->want && !s->done && b[0] == s->want_tag && b[1] == s->want_cmd + 1 &&
@@ -180,6 +187,7 @@ static bool iomcu_rx_one(struct iomcu_shub *s)
 		memcpy(s->reply, b, len);
 		s->reply_len = len;
 		s->done = true;
+		complete(&s->reply_done);
 		return true;
 	}
 	s->unsolicited++;
@@ -257,7 +265,8 @@ static int iomcu_send(struct iomcu_shub *s, const u32 *words, unsigned int n, bo
 			acked = true;
 			break;
 		}
-		iomcu_rx_poll(s);
+		if (!s->has_irq)
+			iomcu_rx_poll(s);
 		usleep_range(20, 50);
 	} while (ktime_us_delta(ktime_get(), t0) < ACK_TIMEOUT_US);
 	if (ack_us)
@@ -313,6 +322,7 @@ static int iomcu_request(struct iomcu_shub *s, u8 tag, u8 cmd, const u8 *payload
 		words[i] = get_unaligned_le32(pkt + 4 * i);
 
 	spin_lock_irqsave(&s->rx_lock, flags);
+	reinit_completion(&s->reply_done);
 	s->want = true;
 	s->done = false;
 	s->want_tag = tag;
@@ -324,16 +334,25 @@ static int iomcu_request(struct iomcu_shub *s, u8 tag, u8 cmd, const u8 *payload
 	if (ret)
 		goto out;
 
-	t0 = ktime_get();
-	do {
-		iomcu_rx_poll(s);
+	if (s->has_irq) {
+		if (!wait_for_completion_timeout(&s->reply_done,
+						 msecs_to_jiffies(REPLY_TIMEOUT_US / 1000)))
+			iomcu_rx_poll(s);
 		spin_lock_irqsave(&s->rx_lock, flags);
 		done = s->done;
 		spin_unlock_irqrestore(&s->rx_lock, flags);
-		if (done)
-			break;
-		usleep_range(50, 100);
-	} while (ktime_us_delta(ktime_get(), t0) < REPLY_TIMEOUT_US);
+	} else {
+		t0 = ktime_get();
+		do {
+			iomcu_rx_poll(s);
+			spin_lock_irqsave(&s->rx_lock, flags);
+			done = s->done;
+			spin_unlock_irqrestore(&s->rx_lock, flags);
+			if (done)
+				break;
+			usleep_range(50, 100);
+		} while (ktime_us_delta(ktime_get(), t0) < REPLY_TIMEOUT_US);
+	}
 
 	if (!done) {
 		s->timeouts++;
@@ -503,6 +522,7 @@ static int iomcu_startup(struct iomcu_shub *s, const struct resource *shmem)
 		return ret;
 
 	spin_lock_irqsave(&s->rx_lock, flags);
+	reinit_completion(&s->mini_done);
 	s->fw_status = -1;
 	spin_unlock_irqrestore(&s->rx_lock, flags);
 
@@ -515,15 +535,24 @@ static int iomcu_startup(struct iomcu_shub *s, const struct resource *shmem)
 	}
 
 	t0 = ktime_get();
-	do {
-		iomcu_rx_poll(s);
+	if (s->has_irq) {
+		if (!wait_for_completion_timeout(&s->mini_done,
+						 msecs_to_jiffies(MINI_TIMEOUT_US / 1000)))
+			iomcu_rx_poll(s);
 		spin_lock_irqsave(&s->rx_lock, flags);
 		status = s->fw_status;
 		spin_unlock_irqrestore(&s->rx_lock, flags);
-		if (status == ST_MINSYSREADY)
-			break;
-		usleep_range(100, 200);
-	} while (ktime_us_delta(ktime_get(), t0) < MINI_TIMEOUT_US);
+	} else {
+		do {
+			iomcu_rx_poll(s);
+			spin_lock_irqsave(&s->rx_lock, flags);
+			status = s->fw_status;
+			spin_unlock_irqrestore(&s->rx_lock, flags);
+			if (status == ST_MINSYSREADY)
+				break;
+			usleep_range(100, 200);
+		} while (ktime_us_delta(ktime_get(), t0) < MINI_TIMEOUT_US);
+	}
 	s->mini_us = ktime_us_delta(ktime_get(), t0);
 
 	if (status != ST_MINSYSREADY) {
@@ -577,6 +606,8 @@ static int iomcu_shub_probe(struct platform_device *pdev)
 	s->tranid = 0x100;
 	mutex_init(&s->xfer_lock);
 	spin_lock_init(&s->rx_lock);
+	init_completion(&s->mini_done);
+	init_completion(&s->reply_done);
 	platform_set_drvdata(pdev, s);
 
 	ipc_np = of_parse_phandle(dev->of_node, "hisilicon,ipc", 0);
@@ -604,6 +635,7 @@ static int iomcu_shub_probe(struct platform_device *pdev)
 		ret = devm_request_irq(dev, irq, iomcu_rx_irq, 0, dev_name(dev), s);
 		if (ret)
 			return dev_err_probe(dev, ret, "mailbox %d irq\n", MBX_RX);
+		s->has_irq = true;
 	} else if (irq != -ENXIO) {
 		return irq;
 	}
