@@ -26,6 +26,8 @@
 #include <linux/regmap.h>
 
 #define PMIC_REG(r)		((r) << 2)
+#define PMIC_STATUS0		PMIC_REG(0x06)
+#define PMIC_STATUS1		PMIC_REG(0x07)
 #define PMIC_IRQ_MASK0		PMIC_REG(0x130)
 #define PMIC_IRQ_MASK1		PMIC_REG(0x131)
 #define PMIC_IRQ_STAT0		PMIC_REG(0x1b0)
@@ -39,6 +41,29 @@ struct hi6250_pwrkey {
 	struct regmap *map;
 	struct input_dev *input;
 };
+
+static ssize_t pmic_status_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct hi6250_pwrkey *pk = dev_get_drvdata(dev);
+	unsigned int r6, r7, s0, s1;
+	int ret;
+
+	ret = regmap_read(pk->map, PMIC_STATUS0, &r6) ?:
+	      regmap_read(pk->map, PMIC_STATUS1, &r7) ?:
+	      regmap_read(pk->map, PMIC_IRQ_STAT0, &s0) ?:
+	      regmap_read(pk->map, PMIC_IRQ_STAT1, &s1);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "status0=0x%02x status1=0x%02x irq0=0x%02x irq1=0x%02x\n",
+			  r6 & 0xff, r7 & 0xff, s0 & 0xff, s1 & 0xff);
+}
+static DEVICE_ATTR_RO(pmic_status);
+
+static struct attribute *hi6250_pwrkey_attrs[] = {
+	&dev_attr_pmic_status.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(hi6250_pwrkey);
 
 static irqreturn_t hi6250_pwrkey_irq(int irq, void *data)
 {
@@ -90,6 +115,7 @@ static int hi6250_pwrkey_probe(struct platform_device *pdev)
 	if (!pk)
 		return -ENOMEM;
 	pk->dev = dev;
+	platform_set_drvdata(pdev, pk);
 
 	pk->map = syscon_regmap_lookup_by_phandle(dev->of_node, "hisilicon,pmic-syscon");
 	if (IS_ERR(pk->map))
@@ -163,6 +189,7 @@ static struct platform_driver hi6250_pwrkey_driver = {
 	.driver = {
 		.name = "hi6250-pmic-powerkey",
 		.of_match_table = hi6250_pwrkey_of_match,
+		.dev_groups = hi6250_pwrkey_groups,
 	},
 };
 module_platform_driver(hi6250_pwrkey_driver);
