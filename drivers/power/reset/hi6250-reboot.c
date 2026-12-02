@@ -21,8 +21,13 @@ struct hi6250_reboot {
 	struct device *dev;
 	struct regmap *pmuctrl;
 	struct regmap *sysctrl;
-	struct gpio_desc *powerhold_gpio;
+	void __iomem *powerhold_base;
 };
+
+#define HI6250_POWERHOLD_PHYS	0xfff0e000UL
+#define HI6250_POWERHOLD_SIZE	0x1000
+#define HI6250_POWERHOLD_BIT	BIT(4)
+#define PL061_GPIODIR		0x400
 
 /* Bootup marker for Hi6250 BL */
 /* TODO: Consider moving into a new driver under hisilicon,hi6250-pmuctrl */
@@ -54,10 +59,6 @@ static void hi6250_reset_with_reason(
   struct hi6250_reboot *hi6250_reboot,
   u8 reason
 ) {
-	/* do some goop with gpio25 */
-	gpiod_set_value_cansleep(hi6250_reboot->powerhold_gpio, 1);
-	mdelay(1000);
-
 	/* setup reboot reason in pmuctrl */
 	regmap_update_bits(hi6250_reboot->pmuctrl,
 	  HI6250_REBOOT_REASON_PMUCTRL_OFFSET,
@@ -105,8 +106,24 @@ static int hi6250_poweroff_handler(
   struct sys_off_data *data
 ) {
 	struct hi6250_reboot *hi6250_reboot = data->cb_data;
-	
-	dev_info(hi6250_reboot->dev, "[poweroff]running out of goops");
+
+	if (hi6250_reboot->powerhold_base) {
+		void __iomem *base = hi6250_reboot->powerhold_base;
+		u32 dir;
+		int i;
+
+		dev_info(hi6250_reboot->dev,
+			 "poweroff: dropping powerhold (0x%lx bit 4)\n",
+			 HI6250_POWERHOLD_PHYS);
+		dir = readl(base + PL061_GPIODIR);
+		writel(dir | HI6250_POWERHOLD_BIT, base + PL061_GPIODIR);
+		for (i = 0; i < 30; i++) {
+			writel(0, base + (HI6250_POWERHOLD_BIT << 2));
+			mdelay(100);
+		}
+		dev_warn(hi6250_reboot->dev,
+			 "poweroff: powerhold did not cut power (VBUS present?), falling back to coldboot\n");
+	}
 
 	hi6250_reset_with_reason(
 		hi6250_reboot,
@@ -117,8 +134,6 @@ static int hi6250_poweroff_handler(
 
 	return NOTIFY_DONE;
 }
-
-static struct hi6250_reboot *hi6250_reboot_pending;	/* bach2: powerhold GPIO still to take */
 
 static int hi6250_reboot_probe(struct platform_device *pdev)
 {
@@ -146,20 +161,11 @@ static int hi6250_reboot_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, PTR_ERR(hi6250_reboot->sysctrl),
 				     "failed to get sysctrl regmap\n");
 
-	/*
-	 * bach2: this driver now registers at subsys_initcall, before the gpio25 controller probes. Restart and
-	 * power-off work without the powerhold GPIO (gpiod_set_value_cansleep(NULL) does nothing), so a missing
-	 * provider is not fatal here: hi6250_reboot_powerhold_late() takes the GPIO once it exists.
-	 */
-	hi6250_reboot->powerhold_gpio = devm_gpiod_get_optional(&pdev->dev, "hisilicon,powerhold",
-							GPIOD_OUT_LOW);
-	if (IS_ERR(hi6250_reboot->powerhold_gpio)) {
-		if (PTR_ERR(hi6250_reboot->powerhold_gpio) != -EPROBE_DEFER)
-			return dev_err_probe(&pdev->dev, PTR_ERR(hi6250_reboot->powerhold_gpio),
-					     "failed to get powerhold gpio\n");
-		hi6250_reboot->powerhold_gpio = NULL;
-		hi6250_reboot_pending = hi6250_reboot;
-	}
+	hi6250_reboot->powerhold_base = devm_ioremap(&pdev->dev,
+						     HI6250_POWERHOLD_PHYS,
+						     HI6250_POWERHOLD_SIZE);
+	if (!hi6250_reboot->powerhold_base)
+		dev_warn(&pdev->dev, "failed to ioremap powerhold mmio\n");
 
 	hi6250_reboot->dev = &pdev->dev;
 	hi6250_reboot_init(hi6250_reboot);
@@ -212,21 +218,3 @@ static int __init hi6250_reboot_driver_init(void)
 	return platform_driver_register(&hi6250_reboot_driver);
 }
 subsys_initcall(hi6250_reboot_driver_init);
-
-static int __init hi6250_reboot_powerhold_late(void)
-{
-	struct hi6250_reboot *r = hi6250_reboot_pending;
-	struct gpio_desc *g;
-
-	if (!r)
-		return 0;
-	g = devm_gpiod_get_optional(r->dev, "hisilicon,powerhold", GPIOD_OUT_LOW);
-	if (IS_ERR(g)) {
-		dev_err(r->dev, "powerhold gpio still unavailable: %ld\n", PTR_ERR(g));
-		return 0;
-	}
-	r->powerhold_gpio = g;
-	dev_info(r->dev, "powerhold gpio taken late\n");
-	return 0;
-}
-late_initcall_sync(hi6250_reboot_powerhold_late);
