@@ -1009,4 +1009,66 @@
 		};
 	};
 };
+
+/*
+ * GPU OPPs 680/800/900 MHz (0242: only together with 0240 + 0241, once the sensor is verified;
+ * docs/mainline-gpu-display.md "Desktop scroll GPU budget", docs/mainline-cpufreq-thermal.md).
+ * These are the upper three stock OPPs (live DT mali@E8970000 operating-points: 680/800/900 MHz at
+ * 820/943/1073 mV). No opp-microvolt, as for the lower four: the AP has no GPU regulator and sends
+ * only the MHz ({0x0003030A, MHz} on LPM3 mailbox 13); LPM3 applies its own voltage for each OPP,
+ * so nothing here can request a voltage above stock. Throttling, step_wise on the GPU sensor:
+ *  70 degC passive: the panfrost devfreq cooling takes back only the new OPPs (states 0-3 =
+ *          900/800/680/480 MHz), i.e. never below today's 480 MHz cap;
+ *  80 degC passive: all states (down to 120 MHz), the stock control temperature;
+ *  100 degC critical (0241).
+ */
+&gpu_opp {
+	opp-680000000 {
+		opp-hz = /bits/ 64 <680000000>;
+	};
+
+	opp-800000000 {
+		opp-hz = /bits/ 64 <800000000>;
+	};
+
+	opp-900000000 {
+		opp-hz = /bits/ 64 <900000000>;
+	};
+};
+
+&gpu {
+	#cooling-cells = <2>;
+};
+
+/ {
+	thermal-zones {
+		gpu-thermal {
+			trips {
+				gpu_warm: gpu-warm {
+					temperature = <70000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				gpu_alert: gpu-alert {
+					temperature = <80000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&gpu_warm>;
+					cooling-device = <&gpu 0 3>;	/* 900 -> 480 MHz */
+				};
+
+				map1 {
+					trip = <&gpu_alert>;
+					cooling-device = <&gpu 0xffffffff 0xffffffff>;	/* all OPPs */
+				};
+			};
+		};
+	};
+};
 #include "hi6250-huawei-bach2-emmc.dtsi"
