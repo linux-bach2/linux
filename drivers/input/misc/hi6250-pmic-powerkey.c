@@ -6,6 +6,7 @@
  *
  *   IRQ status 0x1b0, 0x1b1  write 1 to clear
  *   IRQ mask   0x130, 0x131  1 = masked
+ *   live level 0x06 (STATUS0) bit 7 = 1 while power key is physically pressed (verified on bach2)
  *   parent IRQ               one SoC GPIO, level low, shared by all 16 PMIC sources
  *   power key                status 0x1b0 bit 7 = pressed, bit 6 = released
  *                            (bit 5 = held 1 s, bit 4 = held 6 s; not used here)
@@ -16,14 +17,17 @@
 #include <linux/bits.h>
 #include <linux/input.h>
 #include <linux/interrupt.h>
+#include <linux/jiffies.h>
 #include <linux/mfd/syscon.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/pm_wakeup.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/workqueue.h>
 
 #define PMIC_REG(r)		((r) << 2)
 #define PMIC_STATUS0		PMIC_REG(0x06)
@@ -32,15 +36,45 @@
 #define PMIC_IRQ_MASK1		PMIC_REG(0x131)
 #define PMIC_IRQ_STAT0		PMIC_REG(0x1b0)
 #define PMIC_IRQ_STAT1		PMIC_REG(0x1b1)
+#define STATUS0_PWRKEY_DOWN	BIT(7)
 #define PWRKEY_DOWN		BIT(7)
 #define PWRKEY_UP		BIT(6)
 #define PWRKEY_BITS		(PWRKEY_DOWN | PWRKEY_UP)
+#define PWRKEY_RELEASE_DEBOUNCE_MS 60
 
 struct hi6250_pwrkey {
 	struct device *dev;
 	struct regmap *map;
 	struct input_dev *input;
+	struct mutex lock;
+	struct delayed_work release_work;
+	bool pressed;
 };
+
+static int hi6250_pwrkey_is_down(struct hi6250_pwrkey *pk)
+{
+	unsigned int val;
+	int ret;
+
+	ret = regmap_read(pk->map, PMIC_STATUS0, &val);
+	if (ret)
+		return ret;
+	return !!(val & STATUS0_PWRKEY_DOWN);
+}
+
+static void hi6250_pwrkey_release_work(struct work_struct *work)
+{
+	struct hi6250_pwrkey *pk = container_of(to_delayed_work(work),
+						struct hi6250_pwrkey, release_work);
+
+	mutex_lock(&pk->lock);
+	if (pk->pressed && hi6250_pwrkey_is_down(pk) == 0) {
+		pk->pressed = false;
+		input_report_key(pk->input, KEY_POWER, 0);
+		input_sync(pk->input);
+	}
+	mutex_unlock(&pk->lock);
+}
 
 static ssize_t pmic_status_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -69,6 +103,7 @@ static irqreturn_t hi6250_pwrkey_irq(int irq, void *data)
 {
 	struct hi6250_pwrkey *pk = data;
 	unsigned int st0, st1;
+	int down;
 
 	if (regmap_read(pk->map, PMIC_IRQ_STAT0, &st0) ||
 	    regmap_read(pk->map, PMIC_IRQ_STAT1, &st1))
@@ -83,17 +118,54 @@ static irqreturn_t hi6250_pwrkey_irq(int irq, void *data)
 	if (!(st0 & PWRKEY_BITS))
 		return (st0 || st1) ? IRQ_HANDLED : IRQ_NONE;
 
-	/* A short press can latch both edges before the handler runs: report press, then release. */
 	if (device_may_wakeup(pk->dev))
 		pm_wakeup_event(pk->dev, 0);
-	if (st0 & PWRKEY_DOWN) {
-		input_report_key(pk->input, KEY_POWER, 1);
-		input_sync(pk->input);
+
+	down = hi6250_pwrkey_is_down(pk);
+
+	mutex_lock(&pk->lock);
+	if ((st0 & PWRKEY_DOWN) && (st0 & PWRKEY_UP)) {
+		cancel_delayed_work(&pk->release_work);
+		if (down > 0) {
+			/* Both edges latched while key is still held (UP->DOWN bounce): keep pressed. */
+			if (!pk->pressed) {
+				pk->pressed = true;
+				input_report_key(pk->input, KEY_POWER, 1);
+				input_sync(pk->input);
+			}
+		} else {
+			/* Short tap completed before the threaded handler ran: press then release. */
+			if (!pk->pressed) {
+				input_report_key(pk->input, KEY_POWER, 1);
+				input_sync(pk->input);
+			}
+			pk->pressed = false;
+			input_report_key(pk->input, KEY_POWER, 0);
+			input_sync(pk->input);
+		}
+	} else if (st0 & PWRKEY_DOWN) {
+		cancel_delayed_work(&pk->release_work);
+		if (!pk->pressed) {
+			pk->pressed = true;
+			input_report_key(pk->input, KEY_POWER, 1);
+			input_sync(pk->input);
+		}
+	} else if (st0 & PWRKEY_UP) {
+		if (down > 0) {
+			/* Key is already physically down again: ignore transient release. */
+			cancel_delayed_work(&pk->release_work);
+			if (!pk->pressed) {
+				pk->pressed = true;
+				input_report_key(pk->input, KEY_POWER, 1);
+				input_sync(pk->input);
+			}
+		} else if (pk->pressed) {
+			mod_delayed_work(system_wq, &pk->release_work,
+					 msecs_to_jiffies(PWRKEY_RELEASE_DEBOUNCE_MS));
+		}
 	}
-	if (st0 & PWRKEY_UP) {
-		input_report_key(pk->input, KEY_POWER, 0);
-		input_sync(pk->input);
-	}
+	mutex_unlock(&pk->lock);
+
 	return IRQ_HANDLED;
 }
 
@@ -102,6 +174,7 @@ static void hi6250_pwrkey_mask(void *data)
 	struct hi6250_pwrkey *pk = data;
 
 	regmap_update_bits(pk->map, PMIC_IRQ_MASK0, PWRKEY_BITS, PWRKEY_BITS);
+	cancel_delayed_work_sync(&pk->release_work);
 }
 
 static int hi6250_pwrkey_probe(struct platform_device *pdev)
@@ -115,6 +188,8 @@ static int hi6250_pwrkey_probe(struct platform_device *pdev)
 	if (!pk)
 		return -ENOMEM;
 	pk->dev = dev;
+	mutex_init(&pk->lock);
+	INIT_DELAYED_WORK(&pk->release_work, hi6250_pwrkey_release_work);
 	platform_set_drvdata(pdev, pk);
 
 	pk->map = syscon_regmap_lookup_by_phandle(dev->of_node, "hisilicon,pmic-syscon");
@@ -151,6 +226,7 @@ static int hi6250_pwrkey_probe(struct platform_device *pdev)
 	ret = input_register_device(pk->input);
 	if (ret)
 		return ret;
+	pk->pressed = hi6250_pwrkey_is_down(pk) > 0;
 
 	ret = devm_request_threaded_irq(dev, irq, NULL, hi6250_pwrkey_irq, IRQF_ONESHOT,
 					"hi6250-pmic-powerkey", pk);
