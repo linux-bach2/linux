@@ -287,6 +287,7 @@ struct vxd_dev {
 	unsigned int hw_powered; /* decoder domain powered: registers accessible */
 	unsigned int boot_ptd; /* PTD the firmware was booted with */
 	unsigned int hw_dead;
+	bool suspended; /* system sleep in progress (vxd->mutex) */
 	void *lock; /* basic device level spinlock */
 	struct vxd_state state;
 	struct list_head msgs;

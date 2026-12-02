@@ -512,6 +512,9 @@ static void vxd_schedule_locked(struct vxd_dev *vxd)
 		return;
 	}
 
+	if (vxd->suspended)
+		return;
+
 	if (!vxd->hw_on && !list_empty(&vxd->msgs))
 		dev_err(vxd->dev, "%s: msgs not empty when the HW is off!\n", __func__);
 
@@ -1178,6 +1181,9 @@ static void vxd_worker(void *work)
 	vxd = container_of(work, struct vxd_dev, dwork);
 	mutex_lock(vxd->mutex);
 
+	if (vxd->suspended)
+		goto out_unlock;
+
 #ifdef DEBUG_DECODER_DRIVER
 	dev_dbg(vxd->dev, "%s: jif: %lu, pm: %llu dwr: %llu\n", __func__,
 		jiffies, vxd->pm_start, vxd->dwr_start);
@@ -1675,9 +1681,7 @@ int vxd_suspend_dev(void *dev)
 #ifdef DEBUG_DECODER_DRIVER
 	dev_dbg(dev, "%s: taking a nap!\n", __func__);
 #endif
-
-	/* Cancel the worker first */
-	cancel_delayed_work(vxd->dwork);
+	vxd->suspended = true;
 
 	/* Forcing hardware disable */
 	vxd_make_hw_off_locked(vxd, TRUE);
@@ -1686,6 +1690,15 @@ int vxd_suspend_dev(void *dev)
 	vxd_rewind_msgs_locked(vxd);
 
 	mutex_unlock(vxd->mutex);
+
+	/*
+	 * Cancel the worker and wait for any threaded IRQ outside vxd->mutex so
+	 * a racing worker sees vxd->suspended and exits instead of powering the
+	 * core back on during system sleep.
+	 */
+	cancel_delayed_work_sync(vxd->dwork);
+	if (vxd->module_irq > 0)
+		synchronize_irq(vxd->module_irq);
 
 	return 0;
 }
@@ -1699,6 +1712,14 @@ int vxd_resume_dev(void *dev)
 #ifdef DEBUG_DECODER_DRIVER
 	dev_dbg(dev, "%s: waking up!\n", __func__);
 #endif
+	vxd->suspended = false;
+
+	/*
+	 * Defer rescheduling rewound items to vxd_worker so pm_runtime is
+	 * re-enabled (system resume holds runtime PM disabled until complete).
+	 */
+	if (!list_empty(&vxd->pend))
+		vxd_sched_worker_locked(vxd, 10);
 
 	mutex_unlock(vxd->mutex);
 
