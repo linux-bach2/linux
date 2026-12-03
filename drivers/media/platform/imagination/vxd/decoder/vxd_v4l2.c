@@ -695,8 +695,8 @@ static int vxd_dec_submit_opconfig(struct vxd_dec_ctx *ctx)
 static unsigned int get_sizeimage(int w, int h, struct vxd_dec_fmt *fmt, int plane);
 static unsigned int get_stride(int w, struct vxd_dec_fmt *fmt);
 static int vxd_get_header_info(void *priv);
-static void vxd_dec_apply_capture_fmt(struct vxd_dec_ctx *ctx, struct vxd_dec_q_data *q_data,
-				      struct v4l2_format *f);
+static int vxd_dec_apply_capture_fmt(struct vxd_dec_ctx *ctx, struct vxd_dec_q_data *q_data,
+				     struct v4l2_format *f);
 
 static int vxd_dec_queue_setup(struct vb2_queue *vq,
 			       unsigned int *nbuffers,
@@ -751,7 +751,8 @@ static int vxd_dec_queue_setup(struct vb2_queue *vq,
 		}
 		q_data->width = pix_mp->width;
 		q_data->height = pix_mp->height;
-		vxd_dec_apply_capture_fmt(ctx, q_data, &f);
+		if (vxd_dec_apply_capture_fmt(ctx, q_data, &f))
+			return -EINVAL;
 	}
 
 	*nplanes = q_data->fmt->num_planes;
@@ -916,6 +917,20 @@ static int vxd_dec_buf_prepare(struct vb2_buffer *vb)
 #else
 		buf->buf_info.dma_addr = sg_phys(img_mmu_get_sgl(sgt));
 #endif
+		/*
+		 * The planes are concatenated below; the core's layout (apply_capture_fmt) puts plane
+		 * i + 1 at the page-aligned end of a size_image[i] plane. A larger imported plane would
+		 * move the chroma planes away from where the hardware writes them: refuse it (0226).
+		 */
+		for (plane = 0; plane + 1 < num_planes; plane++) {
+			if (ALIGN(vb2_plane_size(vb, plane), PAGE_SIZE) !=
+			    ALIGN(q_data->size_image[plane], PAGE_SIZE)) {
+				dev_dbg(dev, "CAPTURE plane %d size %lu != layout %u\n", plane,
+					vb2_plane_size(vb, plane), q_data->size_image[plane]);
+				return -EINVAL;
+			}
+		}
+
 		/* Create a single sgt from the plane(s) */
 		sgt_new = kmalloc(sizeof(*sgt_new), GFP_KERNEL);
 		if (!sgt_new)
@@ -1663,6 +1678,7 @@ static int vxd_get_header_info(void *priv)
 					VDEC_BSTRELEMENT_UNSPECIFIED);
 	if (ret) {
 		dev_err(dev, "get_header_info bspp_stream_submit_buffer failed %d\n", ret);
+		mutex_unlock(ctx->mutex);
 		return ret;
 	}
 	mutex_unlock(ctx->mutex);
@@ -1782,25 +1798,39 @@ static int vxd_dec_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
  * Apply a CAPTURE format: picture buffer layout and output configuration (submitted to the core when the
  * stream exists). Used by S_FMT(CAPTURE) and by queue_setup when userspace never set the CAPTURE format
  * (GStreamer's v4l2h264dec only reads it with G_FMT, which the stateful decoder API allows).
+ *
+ * State ownership (bach2 0226): everything written here (q_data, pict_bufcfg, str_opcfg) and the core
+ * stream's picture layout it is submitted to (dd_str_ctx->disp_pict_buf, map_buf_info, opconfig) is per
+ * context = per open file. Nothing in it is shared with other contexts, so a second decoder opened while
+ * another one decodes cannot change the first one's layout; it can only make its own S_FMT, REQBUFS or
+ * QBUF fail. Callers hold vxd->mutex (S_FMT) or vxd->mutex_queue (queue_setup, the vb2 queue lock).
+ *
+ * The layout must equal the one buf_prepare builds: plane i is size_image[i] bytes and starts at the
+ * page-aligned end of plane i - 1. Up to 0225 the 3-plane formats (YUV420M/YUV422M, what GStreamer picks
+ * for an I420 sink) took the plane offsets from the OUTPUT size (1920x1080) while the picture has
+ * coded_height (1088) rows: the core rejected the layout ("Chroma offset [2076672 bytes] is not large
+ * enough to fit minimum plane data [2088960 bytes]") with a WARN while S_FMT still returned 0, and
+ * every CAPTURE QBUF then failed (2026-12-03 08:28 live trial).
+ * Returns 0, or -EINVAL when the core rejects the layout (only this context is affected).
  */
-static void vxd_dec_apply_capture_fmt(struct vxd_dec_ctx *ctx, struct vxd_dec_q_data *q_data,
-				      struct v4l2_format *f)
+static int vxd_dec_apply_capture_fmt(struct vxd_dec_ctx *ctx, struct vxd_dec_q_data *q_data,
+				     struct v4l2_format *f)
 {
 	struct v4l2_pix_format_mplane *pix_mp = &f->fmt.pix_mp;
 	struct vxd_dec_fmt *fmt;
 	unsigned char i = 0, j = 0;
+	unsigned int plane_end = 0;
 
 	fmt = find_format(f, IMG_DEC_FMT_TYPE_CAPTURE);
-	for (i = 0; i < pix_mp->num_planes; i++) {
-		pix_mp->plane_fmt[i].sizeimage =
-			get_sizeimage(ctx->width_orig,
-				ctx->height_orig, fmt, i);
-	}
+	if (!fmt)
+		return -EINVAL;
 	q_data->fmt = fmt;
 	for (i = 0; i < q_data->fmt->num_planes; i++) {
 		q_data->size_image[i] =
 			get_sizeimage(get_stride(pix_mp->width, q_data->fmt),
 				      ctx->height, q_data->fmt, i);
+		/* report the plane size the buffers really get (queue_setup allocates size_image) */
+		pix_mp->plane_fmt[i].sizeimage = q_data->size_image[i];
 	}
 
 	ctx->str_opcfg.pixel_info.pixfmt = q_data->fmt->pixfmt;
@@ -1842,6 +1872,8 @@ static void vxd_dec_apply_capture_fmt(struct vxd_dec_ctx *ctx, struct vxd_dec_q_
 	}
 	ctx->pict_bufcfg.stride_alignment = HW_ALIGN;
 	ctx->pict_bufcfg.byte_interleave = FALSE;
+	/* recomputed on every S_FMT; it used to accumulate over repeated calls */
+	ctx->pict_bufcfg.buf_size = 0;
 	for (i = 0; i < pix_mp->num_planes; i++) {
 		unsigned int plane_size =
 			get_sizeimage(ctx->pict_bufcfg.stride[i],
@@ -1855,11 +1887,10 @@ static void vxd_dec_apply_capture_fmt(struct vxd_dec_ctx *ctx, struct vxd_dec_q_
 		/* Handle the v4l2 multi-planar formats */
 		ctx->str_opcfg.pixel_info.num_planes = 3;
 		ctx->pict_bufcfg.packed = FALSE;
+		/* chroma_offset[i] = end of plane i = start of plane i + 1, as buf_prepare concatenates */
 		for (i = 0; i < pix_mp->num_planes; i++) {
-			ctx->pict_bufcfg.chroma_offset[i] =
-				ALIGN(pix_mp->plane_fmt[i].sizeimage, PAGE_SIZE);
-			ctx->pict_bufcfg.chroma_offset[i] +=
-				(i ? ctx->pict_bufcfg.chroma_offset[i - 1] : 0);
+			plane_end += ALIGN(q_data->size_image[i], PAGE_SIZE);
+			ctx->pict_bufcfg.chroma_offset[i] = plane_end;
 		}
 	} else {
 		/* IMG Decoders support only multi-planar formats */
@@ -1869,7 +1900,7 @@ static void vxd_dec_apply_capture_fmt(struct vxd_dec_ctx *ctx, struct vxd_dec_q_
 		ctx->pict_bufcfg.chroma_offset[1] = 0;
 	}
 
-	vxd_dec_submit_opconfig(ctx);
+	return vxd_dec_submit_opconfig(ctx) ? -EINVAL : 0;
 }
 
 static int vxd_dec_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
@@ -1970,7 +2001,7 @@ static int vxd_dec_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 			return -EBUSY;
 		}
 	} else {
-		vxd_dec_apply_capture_fmt(ctx, q_data, f);
+		ret = vxd_dec_apply_capture_fmt(ctx, q_data, f);
 	}
 
 	return ret;

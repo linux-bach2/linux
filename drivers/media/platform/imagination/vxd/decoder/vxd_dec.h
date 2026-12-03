@@ -384,6 +384,20 @@ typedef void (*decode_cb)(int res_str_id, unsigned int *msg, unsigned int msg_si
  * path (stream_worker -> ctx->cb) must not send messages or map/unmap (it holds ctx->mutex).
  * 2026-12-01 22:05: vxd_send_msg took vxd->mutex with ctx->mutex held while the drain ioctl held
  * vxd->mutex and waited for ctx->mutex: device_run, vxd_worker, the ioctl and QBUF hung (0224).
+ *
+ * bach2 state ownership (0226):
+ *   per context (one per open file; only its own ioctls write it): q_data, pict_bufcfg, str_opcfg,
+ *     width/height(_orig), the core stream (res_str_id: dd_str_ctx->disp_pict_buf, map_buf_info,
+ *     opconfig, comseq_hdr_info), its MMU stream context and buffer maps, its BSPP context.
+ *     S_FMT under vxd->mutex; queue_setup/buf_prepare under vxd->mutex_queue (vb2 queue lock).
+ *   per device (shared by all contexts): the firmware/core (vxd->mutex), the message lists, the
+ *     decode slots (global_avail_slots), the MMU device context. None of these hold a picture
+ *     layout, so one context's format can never be checked against or overwrite another's.
+ *   A layout the core rejects fails that context's S_FMT/REQBUFS/QBUF with -EINVAL, without a
+ *   WARN. 2026-12-03 08:28: a second decoder opened mid-stream with an I420 sink (YUV420M) hit 16
+ *   WARNs; the cause was its own plane offsets (OUTPUT 1080 rows vs 1088 coded rows), not the
+ *   first stream, whose kernel state was untouched (the viewer switched to software because it
+ *   matched the second decoder's "img_dec ... failed" kernel line).
  */
 /*
  * struct vxd_dec_ctx - holds per stream data. Each playback has its own
