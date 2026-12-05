@@ -274,6 +274,21 @@
 		hisilicon,v-offset-b-microvolt = <(-12752)>;
 		hisilicon,c-offset-a = <1000000>;
 		hisilicon,c-offset-b-microamp = <0>;
+		/*
+		 * Battery NTC: stock coul_core adc_batt_temp = 10, ntc_table (raw codes) on the
+		 * vendor T_V_TABLE temperatures (-273, -40..64 step 4, 74, 84, 125 C), and
+		 * ntc_temp_compensation_para (ichg mA, 0.1 C: temp -= value at |I| >= ichg).
+		 */
+		io-channels = <&hkadc 10>;
+		io-channel-names = "batt-temp";
+		hisilicon,ntc-table = <4095 (-2730)>, <3823 (-400)>, <3765 (-360)>, <3698 (-320)>,
+			<3621 (-280)>, <3535 (-240)>, <3440 (-200)>, <3335 (-160)>, <3223 (-120)>,
+			<3104 (-80)>, <2979 (-40)>, <2851 0>, <2721 40>, <2591 80>, <2464 120>,
+			<2339 160>, <2219 200>, <2106 240>, <1999 280>, <1899 320>, <1807 360>,
+			<1722 400>, <1645 440>, <1575 480>, <1511 520>, <1454 560>, <1403 600>,
+			<1357 640>, <1262 740>, <1190 840>, <1038 1250>;
+		hisilicon,ntc-compensation = <3500000 (-40)>, <3000000 (-35)>, <2500000 (-30)>,
+			<2000000 (-25)>, <0 (-15)>;
 	};
 
 	/* /sys/class/backlight/backlight: starts in the bootloader's state, capped by lcd_bl_led. */
@@ -769,6 +784,10 @@
  * (audio-e2, a diagnostic that requests mailbox 14 itself) cannot run its LPM3 stages with this.
  */
 &lpm3_pd {
+	status = "okay";
+};
+
+&hkadc {
 	status = "okay";
 };
 
