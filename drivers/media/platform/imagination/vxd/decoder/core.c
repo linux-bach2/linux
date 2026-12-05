@@ -1526,13 +1526,11 @@ core_stream_set_pictbuf_config(struct vdecdd_ddstr_ctx *dd_str_ctx,
 		 * Ensure that the external picture buffer information
 		 * is compatible with the hardware and convert to internal
 		 * driver representation.
-		 * The layout comes from userspace (S_FMT/REQBUFS of this
-		 * stream's file handle): a rejected layout is an error
-		 * return for that stream, not a WARN (bach2 0226).
 		 */
 		ret = vdecddutils_convert_buffer_config(&dd_str_ctx->str_config_data,
 							&disp_pictbuf.buf_config,
 							&disp_pictbuf.rend_info);
+		VDEC_ASSERT(ret == IMG_SUCCESS);
 		if (ret != IMG_SUCCESS)
 			goto error;
 
@@ -1685,7 +1683,7 @@ core_stream_set_output_config(unsigned int res_str_id,
 		 * decoder state as it was before.
 		 */
 		ret = core_stream_set_pictbuf_config(dd_str_context, pict_bufcfg_handle);
-		/* a rejected userspace layout: error return, no WARN (0226) */
+		VDEC_ASSERT(ret == IMG_SUCCESS);
 		if (ret != IMG_SUCCESS && dd_str_context->disp_pict_buf.rend_info.rendered_size
 		    != 0) {
 			/* Restore old picture buffer configuration */
@@ -2949,7 +2947,7 @@ int core_stream_map_buf(unsigned int res_str_id, enum vdec_buf_type buf_type,
 
 		/* Configure the buffer.. */
 		ret = core_stream_set_pictbuf_config(dd_str_ctx, &buf_info->pictbuf_cfg);
-		/* a rejected userspace layout: error return, no WARN (0226) */
+		VDEC_ASSERT(ret == IMG_SUCCESS);
 		if (ret != IMG_SUCCESS)
 			goto error;
 	}
@@ -3104,7 +3102,7 @@ int core_stream_map_buf_sg(unsigned int res_str_id, enum vdec_buf_type buf_type,
 
 		/* Configure the buffer.. */
 		ret = core_stream_set_pictbuf_config(dd_str_ctx, &buf_info->pictbuf_cfg);
-		/* a rejected userspace layout: error return, no WARN (0226) */
+		VDEC_ASSERT(ret == IMG_SUCCESS);
 		if (ret != IMG_SUCCESS)
 			goto error;
 	}
