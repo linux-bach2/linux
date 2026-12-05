@@ -772,6 +772,19 @@ config GEHC_PMC_ADC
 	  To compile this driver as a module, choose M here: the module will be
 	  called gehc-pmc-adc.
 
+config HI6250_HKADC
+	tristate "HiSilicon Hi6250 HKADC (via the LPM3 IPC)"
+	depends on ARCH_HISI || COMPILE_TEST
+	depends on OF && HAS_IOMEM
+	help
+	  The housekeeping ADC of the HiSilicon Hi6250 (Kirin 659). The AP
+	  reaches it only through the LPM3 firmware, over IPC mailboxes 16
+	  (request) and 0 (reply). It measures the battery NTC and ID and
+	  board thermistors.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called hi6250_hkadc.
+
 config HI8435
 	tristate "Holt Integrated Circuits HI-8435 threshold detector"
 	select IIO_TRIGGERED_EVENT
