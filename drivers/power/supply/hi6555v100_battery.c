@@ -21,13 +21,20 @@
  *
  * Capacity: every POLL_S the open-circuit voltage is estimated as V + I_discharge * R
  * (factory-internal-resistance-micro-ohms of the monitored battery) and looked up in the
- * battery's ocv-capacity table nearest 25 C (there is no battery temperature on mainline).
+ * battery's ocv-capacity table nearest 25 C (one table only, not temperature-corrected).
  * The state starts at that OCV estimate and is then propagated by coulomb counting and pulled
  * towards the OCV estimate with a time constant of TAU_REST_S at low current and TAU_LOAD_S
  * otherwise (a complementary filter). Nothing persists across boots: each boot re-anchors on
  * the OCV estimate.
+ *
+ * Temperature (optional): with io-channels = <HKADC battery-NTC channel> named "batt-temp" and
+ * hisilicon,ntc-table = <code decidegC>... (code descending), every POLL_S the NTC code is read
+ * and interpolated like the vendor coul_core adc_to_temp(); hisilicon,ntc-compensation =
+ * <uA decidegC>... (current descending) then subtracts the first entry whose current is <= |I|
+ * (vendor coul_ntc_temperature_compensation()). The result is POWER_SUPPLY_PROP_TEMP.
  */
 #include <linux/devm-helpers.h>
+#include <linux/iio/consumer.h>
 #include <linux/math64.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
@@ -64,6 +71,9 @@
 #define OCV_TEMP_C		25
 #define MPCT			1000	/* state is kept in milli-percent */
 #define REPORT_HYST		700	/* reported capacity moves only after 0.7 % of change */
+#define NTC_MAX			32
+#define NTC_COMP_MAX		8
+#define TEMP_FAIL_MAX		3	/* consecutive failed reads before TEMP reports -ENODATA */
 
 struct hi6555v100_bat {
 	struct device *dev;
@@ -77,6 +87,10 @@ struct hi6555v100_bat {
 	int c_b;		/* uA, discharge positive (vendor convention) */
 	int r_uohm;
 	int fcc_uah;
+	struct iio_channel *temp_chan;
+	int ntc_n, comp_n;
+	int ntc_code[NTC_MAX], ntc_temp[NTC_MAX];	/* code descending */
+	int comp_ua[NTC_COMP_MAX], comp_dc[NTC_COMP_MAX];
 	/* state, under lock */
 	bool have_state;
 	u32 cl_in, cl_out;
@@ -86,6 +100,9 @@ struct hi6555v100_bat {
 	int i_avg_ua;		/* power_supply convention: > 0 charging */
 	int ocv_uv;
 	int status;
+	int temp_dc;		/* 0.1 C */
+	int temp_fails;
+	bool have_temp;
 };
 
 static int coul_read8(struct hi6555v100_bat *b, unsigned int reg, u8 *v)
@@ -171,6 +188,52 @@ static int ocv_to_mpct(struct hi6555v100_bat *b, int ocv)
 	return t[len - 1].capacity * MPCT;
 }
 
+/* NTC code -> 0.1 C, linear between the table points, clamped at both ends (vendor adc_to_temp()). */
+static int ntc_code_to_dc(struct hi6555v100_bat *b, int code)
+{
+	int i;
+
+	if (code >= b->ntc_code[0])
+		return b->ntc_temp[0];
+	for (i = 1; i < b->ntc_n; i++) {
+		if (code >= b->ntc_code[i])
+			return b->ntc_temp[i] + (b->ntc_temp[i - 1] - b->ntc_temp[i]) *
+			       (code - b->ntc_code[i]) / (b->ntc_code[i - 1] - b->ntc_code[i]);
+	}
+	return b->ntc_temp[b->ntc_n - 1];
+}
+
+/* Called from the poll work only, outside b->lock (the HKADC read sleeps for a few ms). */
+static void hi6555v100_bat_read_temp(struct hi6555v100_bat *b, int ua)
+{
+	int code, dc, ret, i;
+
+	if (!b->temp_chan)
+		return;
+	ret = iio_read_channel_raw(b->temp_chan, &code);
+	if (ret < 0) {
+		dev_warn_ratelimited(b->dev, "battery NTC read failed (%d)\n", ret);
+		mutex_lock(&b->lock);
+		if (++b->temp_fails >= TEMP_FAIL_MAX)
+			b->have_temp = false;
+		mutex_unlock(&b->lock);
+		return;
+	}
+	dc = ntc_code_to_dc(b, code);
+	for (i = 0; i < b->comp_n; i++) {
+		if (abs(ua) >= b->comp_ua[i]) {
+			dc -= b->comp_dc[i];
+			break;
+		}
+	}
+	dev_dbg(b->dev, "ntc code=%d i=%d -> %d dC\n", code, ua, dc);
+	mutex_lock(&b->lock);
+	b->temp_dc = dc;
+	b->temp_fails = 0;
+	b->have_temp = true;
+	mutex_unlock(&b->lock);
+}
+
 static void hi6555v100_bat_update(struct hi6555v100_bat *b)
 {
 	int uv, ua, ocv, soc_ocv, tau, status, old_cap, old_status;
@@ -184,6 +247,7 @@ static void hi6555v100_bat_update(struct hi6555v100_bat *b)
 		return;
 	}
 	/* Discharge current raises the OCV above the terminal voltage, charge lowers it. */
+	hi6555v100_bat_read_temp(b, ua);
 	ocv = uv - (int)div_s64((s64)ua * b->r_uohm, 1000000);
 	soc_ocv = ocv_to_mpct(b, ocv);
 
@@ -256,6 +320,7 @@ static const enum power_supply_property hi6555v100_bat_props[] = {
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CURRENT_AVG,
 	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_TEMP,
 };
 
 static int hi6555v100_bat_get_property(struct power_supply *psy,
@@ -278,6 +343,12 @@ static int hi6555v100_bat_get_property(struct power_supply *psy,
 			return -ENODATA;
 		val->intval = b->fcc_uah;
 		return 0;
+	case POWER_SUPPLY_PROP_TEMP:
+		mutex_lock(&b->lock);
+		ret = b->have_temp ? 0 : -ENODATA;
+		val->intval = b->temp_dc;
+		mutex_unlock(&b->lock);
+		return ret;
 	default:
 		break;
 	}
@@ -314,6 +385,49 @@ static const struct power_supply_desc hi6555v100_bat_desc = {
 	.num_properties	= ARRAY_SIZE(hi6555v100_bat_props),
 	.get_property	= hi6555v100_bat_get_property,
 };
+
+static int hi6555v100_bat_parse_temp(struct hi6555v100_bat *b)
+{
+	struct device_node *np = b->dev->of_node;
+	u32 t[2 * NTC_MAX];
+	int n, i;
+
+	b->temp_chan = devm_iio_channel_get(b->dev, "batt-temp");
+	if (IS_ERR(b->temp_chan)) {
+		n = PTR_ERR(b->temp_chan);
+		b->temp_chan = NULL;
+		if (n == -ENODEV)
+			return 0;	/* no battery temperature */
+		return dev_err_probe(b->dev, n, "batt-temp channel\n");
+	}
+
+	n = of_property_count_u32_elems(np, "hisilicon,ntc-table");
+	if (n < 4 || n > 2 * NTC_MAX || n % 2 ||
+	    of_property_read_u32_array(np, "hisilicon,ntc-table", t, n))
+		return dev_err_probe(b->dev, -EINVAL, "batt-temp needs hisilicon,ntc-table\n");
+	b->ntc_n = n / 2;
+	for (i = 0; i < b->ntc_n; i++) {
+		b->ntc_code[i] = t[2 * i];
+		b->ntc_temp[i] = (s32)t[2 * i + 1];
+		if (i && b->ntc_code[i] >= b->ntc_code[i - 1])
+			return dev_err_probe(b->dev, -EINVAL, "ntc-table codes must descend\n");
+	}
+
+	n = of_property_count_u32_elems(np, "hisilicon,ntc-compensation");
+	if (n > 0) {
+		if (n > 2 * NTC_COMP_MAX || n % 2 ||
+		    of_property_read_u32_array(np, "hisilicon,ntc-compensation", t, n))
+			return dev_err_probe(b->dev, -EINVAL, "bad hisilicon,ntc-compensation\n");
+		b->comp_n = n / 2;
+		for (i = 0; i < b->comp_n; i++) {
+			b->comp_ua[i] = t[2 * i];
+			b->comp_dc[i] = (s32)t[2 * i + 1];
+		}
+	}
+	dev_info(b->dev, "battery temperature: NTC table %d points, %d compensation steps\n",
+		 b->ntc_n, b->comp_n);
+	return 0;
+}
 
 static int hi6555v100_bat_probe(struct platform_device *pdev)
 {
@@ -359,6 +473,10 @@ static int hi6555v100_bat_probe(struct platform_device *pdev)
 		v = 0;
 	b->fcc_uah = v;
 
+	ret = hi6555v100_bat_parse_temp(b);
+	if (ret)
+		return ret;
+
 	coul_voltage_uv(b, &uv);
 	coul_current_ua(b, &ua);
 	dev_info(dev, "coul: ver=%02x,%02x otp=%02x,%02x a=%d b=%d c_a=%d c_b=%d ctrl=%02x raw_v=%d raw_i=%d -> %d uV %d uA (read-only)\n",
@@ -385,6 +503,8 @@ static int hi6555v100_bat_probe(struct platform_device *pdev)
 	hi6555v100_bat_update(b);
 	dev_info(dev, "capacity: ocv=%d uV -> %d %% (R=%d uohm, fcc=%d uAh, poll %d s)\n",
 		 b->ocv_uv, b->capacity, b->r_uohm, b->fcc_uah, POLL_S);
+	if (b->have_temp)
+		dev_info(dev, "temperature: %d.%d C\n", b->temp_dc / 10, abs(b->temp_dc % 10));
 	queue_delayed_work(system_freezable_wq, &b->work, POLL_S * HZ);
 	return 0;
 }
