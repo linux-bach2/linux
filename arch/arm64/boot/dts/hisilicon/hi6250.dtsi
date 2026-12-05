@@ -544,6 +544,18 @@
 		 * LPM3 words on IPC mailbox 14). Mailbox 14 has one client: not together with
 		 * bach2,asp or bach2,audio-e2.
 		 */
+		/*
+		 * HKADC (battery NTC and ID, board thermistors). The AP reaches it only through the
+		 * LPM3 firmware: requests on IPC mailbox 16, replies on mailbox 0 of &mailbox (stock
+		 * hisi_adc.c). The driver maps the mailbox registers without claiming them.
+		 */
+		hkadc: adc {
+			compatible = "hisilicon,hi6250-hkadc";
+			hisilicon,ipc = <&mailbox>;
+			#io-channel-cells = <1>;
+			status = "disabled";
+		};
+
 		lpm3_pd: power-controller {
 			compatible = "hisilicon,hi6250-lpm3-pd";
 			hisilicon,crg-syscon = <&crg_ctrl>;
