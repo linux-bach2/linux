@@ -286,15 +286,30 @@ static struct vxd_dec_fmt vxd_dec_formats[] = {
 		.bytes_pp = 1,
 	},
 #endif
-	/*
-	 * No 3-plane CAPTURE formats (bach2 0227). The PVDEC writes the picture as luma + one interleaved
-	 * CbCr plane (OPERATING_MODE has only the Cb/Cr order bit); its CHROMA2 base address is used for
-	 * separate colour planes (HEVC 4:4:4) only. YUV420M (86031) / YUV422M (81935) were advertised,
-	 * but the hardware wrote NV12-style CbCr into the U plane and never touched the V plane (live test
-	 * 2026-12-03: 10/10 frames equal avdec's picture with U = the interleaved CbCr bytes, V = 0), and
-	 * the core WARNed in vdecddutils_get_render_info (no pixel_pixinfo for these arbitrary-planar codes).
-	 * Not advertised, so ENUM_FMT offers NV12/NV16 and TRY_FMT/S_FMT adjust a 3-plane request to NV12.
-	 */
+	{
+		.fourcc = V4L2_PIX_FMT_YUV420M,
+		.num_planes = 3,
+		.type = IMG_DEC_FMT_TYPE_CAPTURE,
+		.std = VDEC_STD_UNDEFINED,
+		.pixfmt = 86031,
+		.interleave = PIXEL_UV_ORDER,
+		.idc = PIXEL_FORMAT_420,
+		.size_num = 2,
+		.size_den = 1,
+		.bytes_pp = 1,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_YUV422M,
+		.num_planes = 3,
+		.type = IMG_DEC_FMT_TYPE_CAPTURE,
+		.std = VDEC_STD_UNDEFINED,
+		.pixfmt = 81935,
+		.interleave = PIXEL_UV_ORDER,
+		.idc = PIXEL_FORMAT_422,
+		.size_num = 3,
+		.size_den = 1,
+		.bytes_pp = 1,
+	},
 };
 
 #ifdef ERROR_RECOVERY_SIMULATION
@@ -1761,13 +1776,8 @@ static int vxd_dec_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	} else {
 		fmt = find_format(f, IMG_DEC_FMT_TYPE_CAPTURE);
 		if (!fmt) {
-			/* V4L2: adjust, don't fail; e.g. YUV420M, which the hardware can't write (0227) */
-			dev_dbg(vxd_dev->v4l2_dev.dev, "CAPTURE format %p4cc unsupported, using NV12\n",
-				&pix_mp->pixelformat);
-			pix_mp->pixelformat = V4L2_PIX_FMT_NV12;
-			fmt = find_format(f, IMG_DEC_FMT_TYPE_CAPTURE);
-			if (!fmt)
-				return -EINVAL;
+			dev_err(vxd_dev->v4l2_dev.dev, "Unsupported format for dest.\n");
+			return -EINVAL;
 		}
 		for (i = 0; i < fmt->num_planes; i++) {
 			plane_fmt[i].bytesperline = get_stride(pix_mp->width, fmt);
@@ -1874,7 +1884,7 @@ static int vxd_dec_apply_capture_fmt(struct vxd_dec_ctx *ctx, struct vxd_dec_q_d
 	}
 	if (q_data->fmt->pixfmt == 86031 ||
 	    q_data->fmt->pixfmt == 81935) {
-		/* 3-plane formats: none is advertised since 0227 (see vxd_dec_formats) */
+		/* Handle the v4l2 multi-planar formats */
 		ctx->str_opcfg.pixel_info.num_planes = 3;
 		ctx->pict_bufcfg.packed = FALSE;
 		/* chroma_offset[i] = end of plane i = start of plane i + 1, as buf_prepare concatenates */
