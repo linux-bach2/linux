@@ -594,6 +594,12 @@
 				 * at 1000 mA the viewer's load left ~0 mA net charge (UDC not attached).
 				 */
 				hisilicon,input-current-limit-microamp = <2000000>;
+				/*
+				 * P4: CV follows the stock JEITA rows on the battery NTC (0..40 C: this CV,
+				 * 40..50 C: 4100 mV, outside 0..50 C: no charging). 4200 mV is below stock's
+				 * 4208 step CV and 4400 vbat_max: gentler on a pack held plugged in 24/7.
+				 */
+				hisilicon,charge-voltage-max-microvolt = <4200000>;
 			};
 
 			/*
