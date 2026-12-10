@@ -1533,6 +1533,10 @@ static int vxd_dec_release(struct file *file)
 
 	mutex_lock_nested(vxd->mutex, SUBCLASS_BASE);
 
+	/* the core stream is gone (or was never made): another context may own the core now */
+	if (vxd->core_owner == ctx)
+		vxd->core_owner = NULL;
+
 	vxd_destroy_ctx(vxd, ctx);
 
 	idr_remove(vxd->streams, ctx->stream.id);
@@ -1879,6 +1883,49 @@ static void vxd_dec_apply_capture_fmt(struct vxd_dec_ctx *ctx, struct vxd_dec_q_
 	vxd_dec_submit_opconfig(ctx);
 }
 
+/*
+ * bach2: one decoder-core stream at a time.
+ *
+ * The vxd_core layer is per context (mem/MMU context, PTD, firmware mapping), but the decoder core
+ * above it is not: every stream links into device-wide singly linked lists, the hardware picture
+ * queue (hwctx->pend_pict_list), the decoder's and the core's stream lists (dec_ctx->str_list,
+ * global_core_ctx->core_str_ctx) and the MMU device stream list (dev_ctx->str_list). They are walked
+ * and edited by a stream's device_run and stream_worker under that stream's own mutex2/mutex, and by
+ * release() (core_stream_destroy -> decoder_stream_destroy: hwctrl_removefrom_piclist, lst_remove,
+ * kfree of the stream) with no lock at all. With two streams one context's teardown runs into the
+ * other's response handling and submissions: list corruption and writes through stale pointers
+ * (2026-12-10 panics: a stale context kept alive by an inherited fd torn down next to the viewer's).
+ *
+ * So a core stream is created only by the context that owns the core. An owner whose release is in
+ * progress (closing) is waited for, up to 3 s, with vxd->mutex dropped (its release needs it to
+ * finish); any other owner makes stream creation fail with -EBUSY, and userspace decodes in
+ * software instead. Called from S_FMT with vxd->mutex (the video_device lock) held.
+ */
+static int vxd_dec_claim_core(struct vxd_dev *vxd, struct vxd_dec_ctx *ctx)
+{
+	int i;
+
+	lockdep_assert_held(vxd->mutex);
+
+	for (i = 0; i < 300 && vxd->core_owner && vxd->core_owner != ctx &&
+	     READ_ONCE(vxd->core_owner->closing); i++) {
+		mutex_unlock(vxd->mutex);
+		msleep(10);
+		mutex_lock(vxd->mutex);
+	}
+
+	if (vxd->core_owner && vxd->core_owner != ctx) {
+		dev_warn_ratelimited(vxd->dev,
+				     "stream %u: decoder core owned by stream %u%s: -EBUSY\n",
+				     ctx->stream.id, vxd->core_owner->stream.id,
+				     READ_ONCE(vxd->core_owner->closing) ? " (closing)" : "");
+		return -EBUSY;
+	}
+
+	vxd->core_owner = ctx;
+	return 0;
+}
+
 static int vxd_dec_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct v4l2_pix_format_mplane *pix_mp;
@@ -1948,9 +1995,17 @@ static int vxd_dec_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 
 			ctx->strcfgdata.max_dec_frame_buffering = ctx->max_dec_frame_buffering;
 
+			ret = vxd_dec_claim_core(vxd_dev, ctx);
+			if (ret)
+				return ret;
+			/* vxd->mutex may have been dropped while waiting: another S_FMT made the stream */
+			if (ctx->stream_created)
+				return 0;
+
 			ret = core_stream_create(ctx, &ctx->strcfgdata, &ctx->res_str_id);
 			if (ret) {
 				dev_err(dev, "Core stream create failed\n");
+				vxd_dev->core_owner = NULL;
 				return -EINVAL;
 			}
 			ctx->stream_created = TRUE;

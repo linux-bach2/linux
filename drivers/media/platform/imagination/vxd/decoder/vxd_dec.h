@@ -262,6 +262,8 @@ struct time_prof {
  * @pm_start: time, in jiffies, when core become idle
  * @dwr_start: time, in jiffies, when dwr has been started
  */
+struct vxd_dec_ctx;
+
 struct vxd_dev {
 	struct v4l2_device v4l2_dev;
 	void *dev;
@@ -286,6 +288,12 @@ struct vxd_dev {
 	unsigned int hw_on;
 	unsigned int hw_powered; /* decoder domain powered: registers accessible */
 	unsigned int boot_ptd; /* PTD the firmware was booted with */
+	/*
+	 * bach2: the one context that owns a decoder-core stream (vxd->mutex). The decoder core
+	 * (decoder.c, core.c, hw_control.c, vdec_mmu_wrapper.c) keeps device-wide lists every
+	 * stream links into; they are only safe with a single stream. See vxd_dec_claim_core().
+	 */
+	struct vxd_dec_ctx *core_owner;
 	unsigned int hw_dead;
 	bool suspended; /* system sleep in progress (vxd->mutex) */
 	void *lock; /* basic device level spinlock */
