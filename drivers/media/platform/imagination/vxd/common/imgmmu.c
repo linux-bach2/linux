@@ -64,6 +64,32 @@ struct mmu_page_cfg_table {
 };
 
 /*
+ * bach2: mmu_pgt_ok() - is this directory slot a page table of @mmu_dir?
+ *
+ * 2026-12-10 6369 s (pstore): close() of a vxd context (last fd held by bach2-talk) oopsed in
+ * mmu_destroy_directory reading dir_page_table[206] (device VA 0x33800000) = 0x0000000100000000. Panic A (1084 s, vb2_dma_sg_put) found a struct page pointer off by exactly -2^32.
+ * Both are 8-byte slots of kmalloc-8k objects whose upper 32-bit half was changed by +-1: a stray
+ * u32 refcount ++/-- through a stale pointer elsewhere in the decoder, not an MMU logic error.
+ * The directory cannot repair that, but it must not turn it into a panic of the production
+ * monitor: a slot that is not a page table of this directory is reported once and skipped
+ * (leaked) instead of being dereferenced and freed.
+ */
+static bool mmu_pgt_ok(struct mmu_directory *mmu_dir, unsigned int idx)
+{
+	struct mmu_page_cfg_table *pgt = mmu_dir->dir_page_table[idx];
+
+	if (!pgt)
+		return false;
+	if (virt_addr_valid(pgt) && IS_ALIGNED((unsigned long)pgt, sizeof(void *)) &&
+	    pgt->mmu_dir == mmu_dir && pgt->page)
+		return true;
+
+	WARN_ONCE(1, "vxd mmu: directory %p slot %u holds %px, not one of its page tables (memory corrupted elsewhere): skipped\n",
+		  mmu_dir, idx, pgt);
+	return false;
+}
+
+/*
  * mmu_pgt_destroy() - Destruction of a page table (does not follow the
  *                     child pointer)
  * @pgt: pointer to the MMU page table information
@@ -304,7 +330,7 @@ int mmu_destroy_directory(struct mmu_directory *mmu_dir)
 
 	/* destroy every mapping that still exists */
 	for (i = 0; i < MMU_N_TABLE; i++) {
-		if (mmu_dir->dir_page_table[i]) {
+		if (mmu_pgt_ok(mmu_dir, i)) {
 			mmu_pgt_destroy(mmu_dir->dir_page_table[i]);
 			mmu_dir->dir_page_table[i] = NULL;
 		}
@@ -425,6 +451,10 @@ static struct mmu_map *mmu_directory_map(struct mmu_directory *mmu_dir,
 		 * if dir_pgtbl[dir_off] == NULL not yet
 		 * allocated it means all entries are available
 		 */
+		if (dir_pgtbl[dir_off] && !mmu_pgt_ok(mmu_dir, dir_off)) {
+			res = -EFAULT;
+			break;
+		}
 		if (dir_pgtbl[dir_off]) {
 			/*
 			 * inside a pagetable - verify that the required offset
@@ -718,7 +748,7 @@ int mmu_directory_unmap(struct mmu_map *map)
 		 * this page table object does not exist, something destroyed
 		 * it while the mapping was supposed to use it
 		 */
-		if (mmu_dir->dir_page_table[dir_offset]) {
+		if (mmu_pgt_ok(mmu_dir, dir_offset)) {
 			mmu_dir->mmu_info_cfg.pfn_page_write
 				(mmu_dir->dir_page_table[dir_offset]->page,
 				 pg_offset, 0,
@@ -736,7 +766,8 @@ int mmu_directory_unmap(struct mmu_map *map)
 			unsigned int idx = to_update[n_pgs_to_update - 1];
 			struct mmu_page_cfg_table *tbl = mmu_dir->dir_page_table[idx];
 
-			mmu_dir->mmu_info_cfg.pfn_page_update(tbl->page);
+			if (mmu_pgt_ok(mmu_dir, idx))
+				mmu_dir->mmu_info_cfg.pfn_page_update(tbl->page);
 			n_pgs_to_update--;
 		}
 
@@ -766,7 +797,7 @@ unsigned int mmu_directory_get_pagetable_entry(struct mmu_directory *mmu_dir,
 	table_entry = mmu_pg_entry(dev_virt_addr);
 
 	tbl = dir_pgtbl[dir_entry];
-	if (!tbl) {
+	if (!tbl || !mmu_pgt_ok(mmu_dir, dir_entry)) {
 		pr_err("page table entry is NULL\n");
 		return 0xFFFFFF;
 	}
