@@ -1436,6 +1436,21 @@ static int vxd_dec_release(struct file *file)
 	s_q_data = &ctx->q_data[Q_DATA_SRC];
 
 	/*
+	 * bach2: a context closed while its queues still stream (a killed process, the last fput
+	 * of an inherited fd, close without STREAMOFF) took the teardown below with the decoder
+	 * still holding its reference pictures: their CAPTURE mappings were refused ("unmap of a
+	 * buffer still held by the decoder") and freed as derelict buffers when the memory context
+	 * went away (the 2026-12-04 UAF started there). Stop both queues first, CAPTURE then OUTPUT
+	 * as GStreamer does: stop_streaming quiesces the core, flushes the DPB with its references
+	 * dropped and unmaps every buffer while ctx->cb is still set and vxd->mutex is not held.
+	 * The rest of this function then finds nothing streaming. Same locking as the ioctl.
+	 */
+	mutex_lock(vxd->mutex_queue);
+	v4l2_m2m_streamoff(file, ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+	v4l2_m2m_streamoff(file, ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+	mutex_unlock(vxd->mutex_queue);
+
+	/*
 	 * bach2: no decode job may start or still run while the stream is torn down. device_run
 	 * runs from the m2m work, not from the closing task (a killed process closes while its
 	 * jobs go on): it parses into the sequence/PPS buffers freed below and submits pictures
