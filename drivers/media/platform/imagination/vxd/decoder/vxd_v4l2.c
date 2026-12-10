@@ -1149,6 +1149,13 @@ static void vxd_dec_stop_streaming(struct vb2_queue *vq)
 			buf->mapped = FALSE;
 			__list_del_entry(&buf->list);
 		}
+		/*
+		 * bach2: the core lists every stream unit it was given (seq/pic/end_unit, embedded
+		 * in these vb2 buffers) until the stream is destroyed, and the teardown then writes
+		 * to each one (core_fn_free_stream_unit). After REQBUFS freed them that wrote into
+		 * whatever reused the memory. The core is quiet now: drop the units here.
+		 */
+		core_stream_release_bufs(ctx->res_str_id, VDEC_BUFTYPE_BITSTREAM);
 	} else {
 		list_for_each_safe(list, temp, &ctx->reuse_queue) {
 			buf = list_entry(list, struct vxd_buffer, list);

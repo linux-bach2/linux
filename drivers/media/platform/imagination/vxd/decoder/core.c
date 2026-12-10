@@ -215,6 +215,20 @@ struct core_stream_context {
 
 	/* List of sequence header information */
 	struct lst_t seq_hdr_list;
+	/*
+	 * bach2: core-owned copies of the sequence headers that seq_hdr_list caches. The driver
+	 * hands in str_unit->seq_hdr_info pointing into the CAPTURE vb2 buffer (vxd_buffer
+	 * .preparsed_data, memset by every parse and freed by REQBUFS), and the cache kept that
+	 * pointer for the life of the stream: later pictures did ++/-- on its ref_count and the
+	 * stream teardown kfree()d it (an interior pointer). Once vb2 had freed the buffer, the
+	 * kmalloc-8k slot came back as a capture buffer's page array and the stale decrement hit
+	 * pages[206] (2026-12-10 oops in vb2_dma_sg_put, page pointer off by 1 << 32). A ring is
+	 * enough: a header is only read while its pictures are prepared, never sequences later.
+	 */
+#define CORE_SEQ_HDR_STORE 32
+	struct bspp_sequ_hdr_info seq_hdr_store[CORE_SEQ_HDR_STORE];
+	unsigned int seq_hdr_next;
+
 	/* Queue of stream units to be processed */
 	struct lst_t str_unit_list;
 
@@ -1218,6 +1232,15 @@ static int core_stream_resource_destroy(struct core_stream_context *core_str_ctx
 }
 
 /*
+ * bach2: the cached sequence headers live in core_str_ctx->seq_hdr_store, freed with the stream
+ * context: never kfree() them from the resource lists.
+ */
+static int core_fn_keep_seq_hdr(void *item, void *param)
+{
+	return IMG_SUCCESS;
+}
+
+/*
  * @Function core_fn_free_stream_unit
  */
 static int core_fn_free_stream_unit(struct vdecdd_str_unit *str_unit, void *param)
@@ -1297,7 +1320,8 @@ static void core_fn_free_stream(void *param)
 		 * Try and empty the list. Since this function is tearing down the core stream,
 		 * test result using assert and continue to tidy-up as much as possible.
 		 */
-		ret = resource_list_empty(&core_str_ctx->seq_hdr_list, FALSE, NULL, NULL);
+		ret = resource_list_empty(&core_str_ctx->seq_hdr_list, FALSE,
+					  core_fn_keep_seq_hdr, NULL);
 		VDEC_ASSERT(ret == IMG_SUCCESS);
 	}
 
@@ -2697,13 +2721,26 @@ int core_stream_submit_unit(unsigned int res_str_id, struct vdecdd_str_unit *str
 	switch (str_unit->str_unit_type) {
 	case VDECDD_STRUNIT_SEQUENCE_START:
 		if (str_unit->seq_hdr_info) {
+			struct bspp_sequ_hdr_info *seq;
+
+			/*
+			 * bach2: cache a core-owned copy, not the caller's buffer (a CAPTURE vb2
+			 * buffer that is rewritten and freed under the cache): see seq_hdr_store.
+			 */
+			seq = &core_str_ctx->seq_hdr_store[core_str_ctx->seq_hdr_next];
+			core_str_ctx->seq_hdr_next = (core_str_ctx->seq_hdr_next + 1) %
+						     CORE_SEQ_HDR_STORE;
+			*seq = *str_unit->seq_hdr_info;
+			seq->ref_count = 0;
+			str_unit->seq_hdr_info = seq;
+
 			/* Add sequence header to cache. */
 			ret =
 				resource_list_replace(&core_str_ctx->seq_hdr_list,
 						      str_unit->seq_hdr_info,
 						      str_unit->seq_hdr_info->sequ_hdr_id,
 						      &str_unit->seq_hdr_info->ref_count,
-						      NULL, NULL);
+						      core_fn_keep_seq_hdr, NULL);
 
 			if (ret != IMG_SUCCESS)
 				pr_err("[USERSID=0x%08X] Failed to replace resource",
