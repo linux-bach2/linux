@@ -773,11 +773,9 @@
 	hisilicon,eye-pattern = <0x059066DB>;
 	hisilicon,host-eye-pattern = <0x059066DB>;
 	/*
-	 * BC1.2 charger detection in the USB AHB interface (stock dwc_otg detect_charger_type),
-	 * VBUS from the PMIC (stock hisilicon,hisi-pmic-vbus = <0x06 0x01>), polled every 500 ms.
+	 * BC1.2 detection (hisilicon,bc12-charger-detect) is OFF: on 2026-12-11 (C2) the BC mode switch made
+	 * dwc2 IRQ 47 storm ("nobody cared", IRQ disabled, gadget dead). The result was DCP in 520 ms.
 	 */
-	hisilicon,bc12-charger-detect;
-	hisilicon,pmic-syscon = <&pmu_ctrl>;
 	/*
 	 * hi6250.dtsi mode-gpios = <&gpio25 0> is an FPGA-board leftover (stock dwc_otg_hicommon.c
 	 * fpga_usb_mode_gpio, absent from the bach2 stock DT). On bach2 gpio25 0 (gpio@fff0e000 pin 0)
