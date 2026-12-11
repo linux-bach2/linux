@@ -142,6 +142,8 @@ struct hi6523 {
 	bool no_vbus;		/* VBUS absent on the last pass: re-apply once it returns */
 	bool vdpm_low;		/* P6: VINDPM 4460 mV (stock weak-source step), CV capped at 4150 */
 	unsigned int dpm_passes;	/* P6: consecutive passes with STATUS0 DPM set */
+	bool typec_seen;	/* C3: the FUSB302 TCPM psy was found (and logged) once */
+	int typec_last[3];	/* C3: last logged TCPM psy online, usb_type, current_max (mA) */
 	/* R: robustness */
 	bool chg_en;		/* chg_en as last read or written */
 	bool ovp_fault;		/* the software OVP tripped while charging (not a start-up "full" hold) */
@@ -822,6 +824,43 @@ static int hi6523_vdpm_update(struct hi6523 *c, unsigned int s0, int mv, bool en
 	return 0;
 }
 
+/*
+ * C3 (Type-C T1, read only): the FUSB302 (i2c 1-0022) registers its TCPM sink state as the power supply
+ * "tcpm-source-psy-1-0022". Look it up by name every pass (optional: no probe dependency, so a FUSB302
+ * failure never blocks managed charging) and log online/usb_type/current_max when they change. Nothing
+ * here changes the input current limit; that is T1.5.
+ */
+#define HI6523_TCPM_PSY	"tcpm-source-psy-1-0022"
+static void hi6523_typec_poll(struct hi6523 *c)
+{
+	static const char * const ut[] = {
+		[POWER_SUPPLY_USB_TYPE_C] = "C", [POWER_SUPPLY_USB_TYPE_PD] = "PD",
+		[POWER_SUPPLY_USB_TYPE_PD_DRP] = "PD_DRP", [POWER_SUPPLY_USB_TYPE_PD_PPS] = "PD_PPS",
+	};
+	union power_supply_propval v[3] = {};
+	enum power_supply_property p[3] = {
+		POWER_SUPPLY_PROP_ONLINE, POWER_SUPPLY_PROP_USB_TYPE, POWER_SUPPLY_PROP_CURRENT_MAX,
+	};
+	struct power_supply *psy = power_supply_get_by_name(HI6523_TCPM_PSY);
+	int i, now[3];
+
+	if (!psy)
+		return;
+	for (i = 0; i < 3; i++)
+		if (power_supply_get_property(psy, p[i], &v[i]))
+			v[i].intval = -1;
+	power_supply_put(psy);
+	now[0] = v[0].intval;
+	now[1] = v[1].intval;
+	now[2] = v[2].intval < 0 ? -1 : v[2].intval / 1000;
+	if (c->typec_seen && !memcmp(now, c->typec_last, sizeof(now)))
+		return;
+	c->typec_seen = true;
+	memcpy(c->typec_last, now, sizeof(now));
+	dev_info(c->dev, "managed: typec: online=%d usb_type=%s current_max=%d mA (read only, IIN unchanged)\n",
+		 now[0], now[1] >= 0 && now[1] < ARRAY_SIZE(ut) && ut[now[1]] ? ut[now[1]] : "unknown", now[2]);
+}
+
 static void hi6523_p2_work(struct work_struct *w)
 {
 	struct hi6523 *c = container_of(to_delayed_work(w), struct hi6523, work);
@@ -840,6 +879,7 @@ static void hi6523_p2_work(struct work_struct *w)
 	}
 	ev = hi6523_events(c);
 	hi6523_track_chg_en(c, s0, r0, ev);
+	hi6523_typec_poll(c);
 	/*
 	 * No VBUS (unplug, adapter or cable dropout): the chip falls back to its default mode (watchdog off,
 	 * chg_en 0) and does not keep a 0xe9 write in that state, so a re-apply now only fails readback
