@@ -34,9 +34,17 @@
  * "P4": with "hisilicon,charge-voltage-max-microvolt" (clamped to 4100..4400 mV, the stock vbat_max,
  * 50 mV steps) and a battery temperature (POWER_SUPPLY_PROP_TEMP of "battery"), the CV follows the
  * stock JEITA rows (huawei_charger temp_para): below 0 C and above 50 C no charging, 40..50 C CV 4100,
- * 0..40 C the configured CV. ICHG stays 700 mA, at or below every stock row. A stricter row is left
+ * 0..40 C the configured CV. ICHG stays 700 mA (P5 below), at or below every stock row. A stricter row is left
  * only 3 C past its edge (stock hysteresis). Without a temperature the CV is 4100 (P2). The software
  * OVP follows the CV: off above CV + 50 mV, on again below CV - 100 mV.
+ *
+ * "P5": with "hisilicon,charge-current-microamp" and IIN 2000 mA, ICHG in the 10..40 C row is that value,
+ * clamped to 700..1600 mA (stock ichg_ac 2100 mA less the up to 400 mA the stock bias loop trims off the
+ * register when the coulomb counter reads more than the target; this driver has no such loop). Every
+ * other state stays at or below the stock row: 5..10 C 1000 mA (stock 2000), 0..5 C 700 mA (stock 700),
+ * 40..50 C 700 mA (stock 2100), no temperature 700 mA, battery below 3400 mV 700 mA (stock vbat_para
+ * 1950) until 3500 mV, and 700 mA from 38.0 C in the 10..40 C row until below 35.0 C. Without the
+ * property ICHG is 700 mA everywhere (P2/P4).
  */
 #include <linux/bitfield.h>
 #include <linux/i2c.h>
@@ -77,6 +85,10 @@ struct hi6523 {
 	int temp_dc;		/* P4: last battery temperature, 0.1 C (INT_MIN: none) */
 	int cv_max_mv;		/* P4: CV inside 0..40 C */
 	int cv_mv;		/* CV now */
+	int ichg_max_ma;	/* P5: ICHG inside 10..38 C */
+	int ichg_ma;		/* ICHG now */
+	bool warm;		/* P5: 38 C or warmer (until below 35 C): ICHG 700 mA */
+	bool vbat_low;		/* P5: battery below 3400 mV (until 3500 mV): ICHG 700 mA */
 	unsigned int iin_code;
 	unsigned int start_tries;
 	unsigned int fails;	/* consecutive failed loop passes (I2C error or readback mismatch) */
@@ -92,7 +104,7 @@ struct hi6523_field { u8 reg, mask, val; const char *name; };
 static struct hi6523_field p2_fields[] = {
 	{ 0x90, BIT(5),        0,             "chg_en off" },
 	{ 0x92, GENMASK(6, 0), (6 << 3) | 4,  "CV, iterm 300 mA" },	/* CV set by P4 */
-	{ 0x91, GENMASK(4, 0), 6,             "ICHG 700 mA" },
+	{ 0x91, GENMASK(4, 0), 6,             "ICHG" },		/* code set by P5, 6 = 700 mA */
 	{ 0x93, GENMASK(3, 2), 2 << 2,        "fast timer 12 h" },
 	{ 0x94, BIT(2),        BIT(2),        "HW termination on" },
 	{ 0x60, GENMASK(6, 2), P2_IIN_1000 << 2, "IIN" },
@@ -104,6 +116,13 @@ static struct hi6523_field p2_fields[] = {
 #define P2_OVP_RELEASE_MV 100	/* on again below CV - 100 mV (4000 at CV 4100) */
 #define P2_VMIN_MV	3300
 #define P2_PERIOD	(10 * HZ)
+#define P2_ICHG_MA	700	/* stock 0..5 C row, the lowest non-zero stock ICHG */
+#define P5_ICHG_MAX_MA	1600	/* stock ichg_ac 2100 - 400 mA bias margin */
+#define P5_ICHG_COOL_MA	1000	/* 5..10 C (stock 2000) */
+#define P5_WARM_DC	380
+#define P5_WARM_RELEASE_DC 350
+#define P5_VBAT_LOW_MV	3400	/* stock vbat_para: 1950 mA below 3400 mV */
+#define P5_VBAT_LOW_RELEASE_MV 3500
 
 /* P4: stock JEITA rows (temp_para), edges in 0.1 C; row i+1 starts at edge[i]. */
 enum hi6523_jeita { J_COLD, J_0_5, J_5_10, J_NORMAL, J_40_50, J_HOT, J_UNKNOWN };
@@ -325,6 +344,52 @@ static void hi6523_jeita_set(struct hi6523 *c, int row)
 	p2_fields[1].val = (((c->cv_mv - 3800) / 50) << 3) | 4;	/* CV code, iterm 300 mA */
 }
 
+/* hi6523_ichg_ma() inverted, rounding down; only used for 100..2000 mA. */
+static unsigned int hi6523_ichg_code(int ma)
+{
+	if (ma <= 1000)
+		return (max(ma, 100) - 100) / 100;
+	return 9 + (min(ma, 2000) - 1000) / 200;
+}
+
+/* P5: ICHG for the current JEITA row, temperature and battery voltage; never above the stock row. */
+static int hi6523_ichg_pick(struct hi6523 *c)
+{
+	if (c->vbat_low)
+		return P2_ICHG_MA;
+	switch (c->band) {
+	case J_NORMAL:
+		return c->warm ? P2_ICHG_MA : c->ichg_max_ma;
+	case J_5_10:
+		return min(c->ichg_max_ma, P5_ICHG_COOL_MA);
+	default:	/* 0..5 C (stock 700), 40..50 C, no temperature; below 0 / above 50 C chg_en is held 0 */
+		return P2_ICHG_MA;
+	}
+}
+
+/* P5: update the warm / low-battery flags (with hysteresis) and the ICHG field; true if ICHG changed. */
+static bool hi6523_ichg_update(struct hi6523 *c, int mv)
+{
+	int ma;
+
+	if (c->temp_dc == INT_MIN)
+		c->warm = false;		/* J_UNKNOWN: 700 mA anyway */
+	else if (c->temp_dc >= P5_WARM_DC)
+		c->warm = true;
+	else if (c->temp_dc < P5_WARM_RELEASE_DC)
+		c->warm = false;
+	if (mv > 0 && mv < P5_VBAT_LOW_MV)
+		c->vbat_low = true;
+	else if (mv >= P5_VBAT_LOW_RELEASE_MV)
+		c->vbat_low = false;
+	ma = hi6523_ichg_pick(c);
+	if (ma == c->ichg_ma)
+		return false;
+	c->ichg_ma = ma;
+	p2_fields[2].val = hi6523_ichg_code(ma);
+	return true;
+}
+
 static int hi6523_chg_off(struct hi6523 *c, const char *why)
 {
 	int ret = regmap_update_bits(c->map, HI6523_CHG_REG0, CHG_REG0_CHG_EN, 0);
@@ -382,18 +447,19 @@ static void hi6523_p2_log(struct hi6523 *c, const char *tag)
 
 	for (i = 0; i < 7; i++)
 		regmap_read(c->map, regs[i], &r[i]);
-	dev_info(c->dev, "managed (%s): 92=%02x 91=%02x 93=%02x 94=%02x 60=%02x e9=%02x 90=%02x vbat=%d mV temp=%s%d.%d C jeita=%s cv=%d mV\n",
+	dev_info(c->dev, "managed (%s): 92=%02x 91=%02x 93=%02x 94=%02x 60=%02x e9=%02x 90=%02x vbat=%d mV temp=%s%d.%d C jeita=%s cv=%d mV ichg=%d mA%s%s\n",
 		 tag, r[0], r[1], r[2], r[3], r[4], r[5], r[6], hi6523_battery_mv(),
 		 c->temp_dc < 0 && c->temp_dc != INT_MIN ? "-" : "",
 		 c->temp_dc == INT_MIN ? 0 : abs(c->temp_dc) / 10, c->temp_dc == INT_MIN ? 0 : abs(c->temp_dc) % 10,
-		 jeita_name[c->band], c->cv_mv);
+		 jeita_name[c->band], c->cv_mv, c->ichg_ma, c->warm ? " (warm)" : "",
+		 c->vbat_low ? " (vbat low)" : "");
 }
 
 static void hi6523_p2_work(struct work_struct *w)
 {
 	struct hi6523 *c = container_of(to_delayed_work(w), struct hi6523, work);
 	unsigned int s0, r0;
-	bool row_changed = false, en;
+	bool row_changed = false, ichg_changed, en;
 	int mv, row;
 
 	if (!c->managed)
@@ -436,11 +502,15 @@ static void hi6523_p2_work(struct work_struct *w)
 		dev_info(c->dev, "managed: battery %d mV < %d mV, charging again\n", mv,
 			 c->cv_mv - P2_OVP_RELEASE_MV);
 	}
+	ichg_changed = hi6523_ichg_update(c, mv);
 	en = !c->ovp && !c->temp_hold;
-	if (row_changed || c->fails || !hi6523_p2_holds(c) || (en && !(r0 & CHG_REG0_CHG_EN)) ||
+	if (row_changed || ichg_changed || c->fails || !hi6523_p2_holds(c) || (en && !(r0 & CHG_REG0_CHG_EN)) ||
 	    (c->temp_hold && (r0 & CHG_REG0_CHG_EN))) {
-		/* a JEITA row change, a failed pass, or e.g. a default-mode reset (watchdog expiry, VBUS loss): (re-)apply */
-		if (!row_changed && c->fails < 2)
+		/*
+		 * a JEITA row or ICHG change, a failed pass, or e.g. a default-mode reset (watchdog expiry,
+		 * VBUS loss): (re-)apply
+		 */
+		if (!row_changed && !ichg_changed && c->fails < 2)
 			hi6523_p2_log(c, "drift, re-applying");
 		if (hi6523_p2_apply(c, en)) {
 			/* p2_apply already set chg_en = 0; keep managing and retry on the next pass */
@@ -452,6 +522,8 @@ static void hi6523_p2_work(struct work_struct *w)
 		c->fails = 0;
 		if (row_changed)
 			hi6523_p2_log(c, c->temp_hold ? "JEITA row applied, chg_en held 0" : "JEITA row applied");
+		else if (ichg_changed)
+			hi6523_p2_log(c, "ICHG applied");
 	}
 again:
 	schedule_delayed_work(&c->work, P2_PERIOD);
@@ -483,7 +555,7 @@ static void hi6523_p2_start_cancel(void *data)
 
 static void hi6523_p2_start(struct hi6523 *c, unsigned int s0)
 {
-	u32 ua = 0, uv = 0;
+	u32 ua = 0, uv = 0, ichg_ua = 0;
 	int mv = hi6523_battery_mv(), ret;
 
 	if (mv == -ENODEV && c->start_tries++ < 12) {	/* the battery driver may probe later */
@@ -516,6 +588,11 @@ static void hi6523_p2_start(struct hi6523 *c, unsigned int s0)
 		c->ovp = true;
 	of_property_read_u32(c->dev->of_node, "hisilicon,input-current-limit-microamp", &ua);
 	p2_fields[5].val = (ua >= 2000000 ? P2_IIN_2000 : P2_IIN_1000) << 2;
+	/* P5: a raised ICHG only with the DCP input limit (stock: ichg_ac goes with iin_ac), in chip steps */
+	of_property_read_u32(c->dev->of_node, "hisilicon,charge-current-microamp", &ichg_ua);
+	c->ichg_max_ma = ua >= 2000000 ? clamp_t(int, ichg_ua / 1000, P2_ICHG_MA, P5_ICHG_MAX_MA) : P2_ICHG_MA;
+	c->ichg_max_ma = hi6523_ichg_ma(hi6523_ichg_code(c->ichg_max_ma));
+	hi6523_ichg_update(c, mv);
 	INIT_DELAYED_WORK(&c->work, hi6523_p2_work);
 	ret = hi6523_p2_apply(c, !c->ovp && !c->temp_hold);
 	if (ret) {

@@ -600,6 +600,14 @@
 				 * 4208 step CV and 4400 vbat_max: gentler on a pack held plugged in 24/7.
 				 */
 				hisilicon,charge-voltage-max-microvolt = <4200000>;
+				/*
+				 * P5: ICHG 1400 mA in the 10..38 C row: what the stock bootloader programs
+				 * open-loop (fastboot_battery ichrg_limit_ac 1500 -> code 11), below stock
+				 * ichg_ac 2100 less its 400 mA bias trim; 0.19 C on the 7350 mAh pack. The
+				 * driver caps it at 1600, at 1000 mA in 5..10 C, 700 mA from 38 C, in the
+				 * other rows, without a temperature, below 3400 mV and with IIN 1000 mA.
+				 */
+				hisilicon,charge-current-microamp = <1400000>;
 			};
 
 			/*
