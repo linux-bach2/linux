@@ -743,6 +743,13 @@
 	 */
 	hisilicon,bc12-charger-detect;
 	hisilicon,pmic-syscon = <&pmu_ctrl>;
+	/*
+	 * hi6250.dtsi mode-gpios = <&gpio25 0> is an FPGA-board leftover (stock dwc_otg_hicommon.c
+	 * fpga_usb_mode_gpio, absent from the bach2 stock DT). On bach2 gpio25 0 (gpio@fff0e000 pin 0)
+	 * is the FUSB302 INT_N (stock fusb30x_i2c4@22 fairchild,int_n); the PHY held it as an output
+	 * ("mode", out lo, 2026-12-11). The driver uses devm_gpiod_get_optional: no GPIO = no-op.
+	 */
+	/delete-property/ mode-gpios;
 };
 
 &usb {
