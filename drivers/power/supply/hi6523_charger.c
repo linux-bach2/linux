@@ -25,7 +25,7 @@
  *
  * With "hisilicon,managed-charging" in DT it manages charging (bring-up docs/mainline-power.md,
  * "P2"), with every value at or below the most conservative stock setting: CV 4100 mV, ICHG 700 mA,
- * termination 300 mA (HW termination on), fast-charge timer 12 h, input limit 1000 mA (2000 mA only
+ * termination 300 mA (HW termination on), fast-charge timer 12 h, input limit 1000 mA (code 13 = 1900 mA only
  * via "hisilicon,input-current-limit-microamp"), the chip's I2C watchdog at 40 s, kicked every 10 s.
  * Only those fields are written, each read-modify-write and read back. Any mismatch is re-applied
  * once; an I2C error or a battery voltage above 4150 mV turns charging off. remove/shutdown turn it off.
@@ -157,7 +157,11 @@ struct hi6523 {
 /* P2 fields: register, mask, value. Order matters: chg_en off first, on last. */
 struct hi6523_field { u8 reg, mask, val; const char *name; };
 #define P2_IIN_1000 4		/* BUCK_REG0[6:2] code: 1000 mA */
-#define P2_IIN_2000 13		/* 2000 mA, opt-in for a known DCP */
+/*
+ * DT input-current-limit 2000000 opt-in for a known DCP (MF-08). Code 13 is 1900 mA by the vendor table
+ * (stock iin_ac 2000 would be code 14); kept at 13, verified on 2026-11-29 (+680 mA), on the safe side.
+ */
+#define P2_IIN_1900 13
 static struct hi6523_field p2_fields[] = {
 	{ 0x90, BIT(5),        0,             "chg_en off" },
 	{ 0x92, GENMASK(6, 0), (6 << 3) | 4,  "CV, iterm 300 mA" },	/* CV set by P4 */
@@ -258,11 +262,11 @@ static int hi6523_ichg_ma(unsigned int code)
 	return 4500;
 }
 
-/* Vendor BUCK_REG0 table: 100, 150, 500, 900, 1000, 1200, then 100 mA steps to 2200, ... */
+/* Vendor BUCK_REG0[6:2] table (hisi_scharger_v300.c hi6523_get_input_current(); 27..31 read as 3200) */
 static int hi6523_iin_ma(unsigned int code)
 {
-	static const u16 t[] = { 100, 150, 500, 900, 1000, 1200, 1300, 1400, 1500, 1600, 1700,
-				 1800, 1900, 2000, 2100, 2200, 2400, 2600, 2800, 3000, 3200 };
+	static const u16 t[] = { 100, 130, 470, 900, 1000, 1080, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900,
+				 2000, 2100, 2200, 2280, 2400, 2480, 2600, 2680, 2800, 2880, 3000, 3080, 3200 };
 
 	return t[min_t(unsigned int, code, ARRAY_SIZE(t) - 1)];
 }
@@ -919,7 +923,7 @@ static void hi6523_p2_start(struct hi6523 *c, unsigned int s0)
 	if (mv > c->cv_mv + P2_OVP_MARGIN_MV)
 		c->ovp = true;
 	of_property_read_u32(c->dev->of_node, "hisilicon,input-current-limit-microamp", &ua);
-	p2_fields[5].val = (ua >= 2000000 ? P2_IIN_2000 : P2_IIN_1000) << 2;
+	p2_fields[5].val = (ua >= 2000000 ? P2_IIN_1900 : P2_IIN_1000) << 2;
 	/* P5: a raised ICHG only with the DCP input limit (stock: ichg_ac goes with iin_ac), in chip steps */
 	of_property_read_u32(c->dev->of_node, "hisilicon,charge-current-microamp", &ichg_ua);
 	c->ichg_max_ma = ua >= 2000000 ? clamp_t(int, ichg_ua / 1000, P2_ICHG_MA, P5_ICHG_MAX_MA) : P2_ICHG_MA;

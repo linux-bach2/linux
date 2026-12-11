@@ -590,7 +590,8 @@
 				/* P2 managed charging (docs/mainline-power.md): CV 4100 mV, 700 mA, 40 s HW watchdog */
 				hisilicon,managed-charging;
 				/*
-				 * IIN 2000 mA = stock iin_ac (DCP). The tablet runs 24/7 on a wall adapter;
+				 * IIN opt-in (the driver programs code 13 = 1900 mA by the vendor table; stock iin_ac
+				 * 2000 mA, DCP). The tablet runs 24/7 on a wall adapter;
 				 * at 1000 mA the viewer's load left ~0 mA net charge (UDC not attached).
 				 */
 				hisilicon,input-current-limit-microamp = <2000000>;
