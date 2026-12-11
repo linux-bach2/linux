@@ -737,6 +737,12 @@
 	/* agassi2 values; bach2 stock values not yet extracted */
 	hisilicon,eye-pattern = <0x059066DB>;
 	hisilicon,host-eye-pattern = <0x059066DB>;
+	/*
+	 * BC1.2 charger detection in the USB AHB interface (stock dwc_otg detect_charger_type),
+	 * VBUS from the PMIC (stock hisilicon,hisi-pmic-vbus = <0x06 0x01>), polled every 500 ms.
+	 */
+	hisilicon,bc12-charger-detect;
+	hisilicon,pmic-syscon = <&pmu_ctrl>;
 };
 
 &usb {

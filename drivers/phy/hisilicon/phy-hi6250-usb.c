@@ -11,11 +11,41 @@
 #include <linux/regmap.h>
 #include <linux/gpio/consumer.h>
 #include <linux/clk.h>
+#include <linux/delay.h>
+#include <linux/jiffies.h>
+#include <linux/mutex.h>
+#include <linux/power_supply.h>
 #include <linux/reset.h>
+#include <linux/workqueue.h>
 
 #define USB_AHBIF_CTRL0 0
 #define USB_AHBIF_CTRL2 0x08
 #define USB_AHBIF_CTRL3 0x0C
+
+/*
+ * BC1.2 block of the USB OTG AHB interface (vendor 4.4 drivers/usb/susb/hisi_usb_otg_type.h,
+ * struct usb_ahbif_registers; sequence from dwc_otg_hicommon.c detect_charger_type()). While
+ * BC_CTRL3.bc_mode = 1 the PHY's UTMI controls come from BC_CTRL4, not from the controller.
+ */
+#define USB_AHBIF_BC_CTRL3	0x24
+#define USB_AHBIF_BC_CTRL4	0x28
+#define USB_AHBIF_BC_CTRL5	0x2c
+#define USB_AHBIF_BC_STS2	0x44
+#define BC_CTRL3_BC_MODE	BIT(0)
+#define BC_CTRL4_DMPULLDOWN	BIT(9)
+#define BC_CTRL4_SUSPENDM	BIT(10)
+#define BC_CTRL5_CHRG_SEL	BIT(1)	/* 0: VDP_SRC on D+, sense D- (primary); 1: the reverse */
+#define BC_CTRL5_VDAT_SRC_EN	BIT(2)
+#define BC_CTRL5_VDAT_DET_EN	BIT(3)
+#define BC_CTRL5_DCD_EN		BIT(4)
+#define BC_CTRL5_DET		(BC_CTRL5_CHRG_SEL | BC_CTRL5_VDAT_SRC_EN | BC_CTRL5_VDAT_DET_EN)
+#define BC_STS2_FS_VPLUS	BIT(2)
+#define BC_STS2_CHG_DET		BIT(4)
+
+/* VBUS: Hi6555V100 PMIC STATUS0 bit 1 (stock DT hisilicon,hisi-pmic-vbus = <0x06 0x01>) */
+#define PMIC_STATUS0		(0x06 << 2)
+#define PMIC_STATUS0_VBUS	BIT(1)
+#define BC12_POLL_MS		500
 
 #define BIT_AHBIF_CTRL0_IDSEL (3<<4)
 #define BIT_AHBIF_CTRL0_IDSEL_LOW (1<<4)
@@ -45,6 +75,16 @@ struct hi6250_priv {
 	struct gpio_desc *mode_gpio;
 	unsigned int eyepattern;
 	unsigned int host_eyepattern;
+
+	/* BC1.2 charger detection ("hisilicon,bc12-charger-detect") */
+	struct regmap *pmu;
+	struct power_supply *psy;
+	struct delayed_work bc_work;
+	struct mutex lock;		/* powered, BC registers, vbus/bc_* */
+	bool powered;			/* between power_on and power_off: ahbif clocked */
+	bool vbus, vbus_seen, bc_done, bc_note;
+	enum power_supply_usb_type bc_type;
+	bool bc_dcd_timeout;
 };
 
 static int hi6250_phy_power_on(struct hi6250_priv *priv)
@@ -120,6 +160,9 @@ static int hi6250_phy_power_on(struct hi6250_priv *priv)
 
 	dev_info(priv->dev, "phy power on\n");
 
+	mutex_lock(&priv->lock);
+	priv->powered = true;
+	mutex_unlock(&priv->lock);
 	return 0;
 out:
 	dev_err(priv->dev, "failed to setup phy ret: %d\n", ret);
@@ -130,6 +173,11 @@ out:
 static int hi6250_phy_power_off(struct hi6250_priv *priv)
 {
 	int ret;
+
+	/* waits for a running BC1.2 detection; it always leaves bc_mode = 0 */
+	mutex_lock(&priv->lock);
+	priv->powered = false;
+	mutex_unlock(&priv->lock);
 
 	/* reset controller */
 	ret = reset_control_assert(priv->rst_phy_hclk);
@@ -177,6 +225,216 @@ static int hi6250_phy_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 	return 0;
 }
 
+/*
+ * BC1.2 detection, step for step the stock detect_charger_type(): DCD (data contact: D+ low for
+ * 10 consecutive 1 ms samples, 900 ms timeout -> "unknown", as stock), primary detection (VDP_SRC
+ * on D+, D- sensed: no charger port -> SDP), secondary detection (VDM_SRC on D-, D+ sensed:
+ * CDP or DCP). Called with priv->lock held and the PHY powered. Unlike stock, VDP_SRC is not kept
+ * on after a DCP: bc_mode is always released, which hands D+ back to the controller.
+ */
+static enum power_supply_usb_type hi6250_bc12_detect(struct hi6250_priv *priv, unsigned int *sts)
+{
+	struct regmap *a = priv->ahbif;
+	enum power_supply_usb_type type;
+	unsigned int c4 = 0, v = 0;
+	unsigned long expire;
+	int low = 0;
+
+	priv->bc_dcd_timeout = false;
+	regmap_read(a, USB_AHBIF_BC_CTRL4, &c4);
+	regmap_write(a, USB_AHBIF_BC_CTRL3, BC_CTRL3_BC_MODE);
+	/* PHY suspend, D- pull-down (IDM_SINK for DCD) */
+	regmap_update_bits(a, USB_AHBIF_BC_CTRL4, BC_CTRL4_SUSPENDM | BC_CTRL4_DMPULLDOWN,
+			   BC_CTRL4_DMPULLDOWN);
+	regmap_update_bits(a, USB_AHBIF_BC_CTRL5, BC_CTRL5_DCD_EN, BC_CTRL5_DCD_EN);
+	expire = jiffies + msecs_to_jiffies(900);
+	msleep(50);
+	while (low < 10) {
+		regmap_read(a, USB_AHBIF_BC_STS2, &v);
+		low = (v & BC_STS2_FS_VPLUS) ? 0 : low + 1;
+		usleep_range(1000, 1200);
+		if (time_after(jiffies, expire)) {
+			priv->bc_dcd_timeout = true;
+			break;
+		}
+	}
+	regmap_update_bits(a, USB_AHBIF_BC_CTRL5, BC_CTRL5_DCD_EN, 0);
+	sts[0] = v;
+	sts[1] = sts[2] = 0;
+	if (priv->bc_dcd_timeout) {
+		type = POWER_SUPPLY_USB_TYPE_UNKNOWN;	/* stock: CHARGER_TYPE_UNKNOWN, IIN 1000 mA */
+		goto release;
+	}
+
+	/* primary detection */
+	regmap_update_bits(a, USB_AHBIF_BC_CTRL5, BC_CTRL5_DET,
+			   BC_CTRL5_VDAT_SRC_EN | BC_CTRL5_VDAT_DET_EN);
+	msleep(40);
+	regmap_read(a, USB_AHBIF_BC_STS2, &sts[1]);
+	regmap_update_bits(a, USB_AHBIF_BC_CTRL5, BC_CTRL5_DET, 0);
+	if (!(sts[1] & BC_STS2_CHG_DET)) {
+		type = POWER_SUPPLY_USB_TYPE_SDP;
+		goto release;
+	}
+
+	/* secondary detection */
+	regmap_update_bits(a, USB_AHBIF_BC_CTRL5, BC_CTRL5_DET, BC_CTRL5_DET);
+	msleep(40);
+	regmap_read(a, USB_AHBIF_BC_STS2, &sts[2]);
+	regmap_update_bits(a, USB_AHBIF_BC_CTRL5, BC_CTRL5_DET, 0);
+	type = (sts[2] & BC_STS2_CHG_DET) ? POWER_SUPPLY_USB_TYPE_DCP : POWER_SUPPLY_USB_TYPE_CDP;
+
+release:
+	regmap_update_bits(a, USB_AHBIF_BC_CTRL4, BC_CTRL4_SUSPENDM | BC_CTRL4_DMPULLDOWN,
+			   c4 | BC_CTRL4_SUSPENDM);
+	msleep(10);
+	regmap_write(a, USB_AHBIF_BC_CTRL3, 0);
+	return type;
+}
+
+static const char *hi6250_bc12_name(struct hi6250_priv *priv)
+{
+	switch (priv->bc_type) {
+	case POWER_SUPPLY_USB_TYPE_SDP: return "SDP";
+	case POWER_SUPPLY_USB_TYPE_CDP: return "CDP";
+	case POWER_SUPPLY_USB_TYPE_DCP: return "DCP";
+	default: return priv->bc_dcd_timeout ? "UNKNOWN (DCD timeout)" : "UNKNOWN";
+	}
+}
+
+static void hi6250_bc12_work(struct work_struct *w)
+{
+	struct hi6250_priv *priv = container_of(to_delayed_work(w), struct hi6250_priv, bc_work);
+	unsigned int st, sts[3];
+	unsigned long t0;
+	bool vbus, changed = false;
+
+	if (regmap_read(priv->pmu, PMIC_STATUS0, &st))
+		goto again;
+	vbus = st & PMIC_STATUS0_VBUS;
+
+	mutex_lock(&priv->lock);
+	if (vbus != priv->vbus) {
+		/* edge: forget the old result; the next pass (>= 500 ms later) detects */
+		priv->vbus = vbus;
+		priv->vbus_seen = false;
+		priv->bc_done = false;
+		priv->bc_note = false;
+		priv->bc_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+		changed = true;
+		dev_info(priv->dev, "bc12: VBUS %s\n", vbus ? "on" : "off");
+	} else if (vbus && !priv->bc_done && !priv->vbus_seen) {
+		priv->vbus_seen = true;		/* debounce: one more pass */
+	} else if (vbus && !priv->bc_done) {
+		/* not detected yet: CURRENT_MAX stays at 500 mA */
+		if (!priv->powered || priv->mode == PHY_MODE_USB_HOST) {
+			if (!priv->bc_note)
+				dev_info(priv->dev, "bc12: %s, detection postponed\n",
+					 priv->powered ? "host role" : "PHY off");
+			priv->bc_note = true;
+		} else {
+			t0 = jiffies;
+			priv->bc_type = hi6250_bc12_detect(priv, sts);
+			priv->bc_done = true;
+			changed = true;
+			dev_info(priv->dev, "bc12: %s in %u ms (sts2 dcd %04x pri %04x sec %04x)\n",
+				 hi6250_bc12_name(priv), jiffies_to_msecs(jiffies - t0),
+				 sts[0], sts[1], sts[2]);
+		}
+	}
+	mutex_unlock(&priv->lock);
+	if (changed)
+		power_supply_changed(priv->psy);
+again:
+	queue_delayed_work(system_freezable_power_efficient_wq, &priv->bc_work,
+			   msecs_to_jiffies(BC12_POLL_MS));
+}
+
+static int hi6250_bc12_get_property(struct power_supply *psy, enum power_supply_property psp,
+				    union power_supply_propval *val)
+{
+	struct hi6250_priv *priv = power_supply_get_drvdata(psy);
+
+	mutex_lock(&priv->lock);
+	switch (psp) {
+	case POWER_SUPPLY_PROP_ONLINE:
+		val->intval = priv->vbus;
+		break;
+	case POWER_SUPPLY_PROP_USB_TYPE:
+		val->intval = priv->bc_done ? priv->bc_type : POWER_SUPPLY_USB_TYPE_UNKNOWN;
+		break;
+	case POWER_SUPPLY_PROP_CURRENT_MAX:
+		/* stock charging_core: iin_usb 470 (reg code 500), iin_bc_usb/iin_nonstd 1000, iin_ac 2000 */
+		if (!priv->vbus)
+			val->intval = 0;
+		else if (!priv->bc_done || priv->bc_type == POWER_SUPPLY_USB_TYPE_SDP)
+			val->intval = 500000;
+		else if (priv->bc_type == POWER_SUPPLY_USB_TYPE_DCP)
+			val->intval = 2000000;
+		else
+			val->intval = 1000000;	/* CDP, unknown (DCD timeout) */
+		break;
+	default:
+		mutex_unlock(&priv->lock);
+		return -EINVAL;
+	}
+	mutex_unlock(&priv->lock);
+	return 0;
+}
+
+static const enum power_supply_property hi6250_bc12_props[] = {
+	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_USB_TYPE,
+	POWER_SUPPLY_PROP_CURRENT_MAX,
+};
+
+static const struct power_supply_desc hi6250_bc12_desc = {
+	.name		= "hi6250-usb-bc12",
+	.type		= POWER_SUPPLY_TYPE_USB,
+	.usb_types	= BIT(POWER_SUPPLY_USB_TYPE_SDP) | BIT(POWER_SUPPLY_USB_TYPE_CDP) |
+			  BIT(POWER_SUPPLY_USB_TYPE_DCP) | BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
+	.properties	= hi6250_bc12_props,
+	.num_properties	= ARRAY_SIZE(hi6250_bc12_props),
+	.get_property	= hi6250_bc12_get_property,
+};
+
+static char *hi6250_bc12_supplicants[] = { "charger" };
+
+static void hi6250_bc12_stop(void *data)
+{
+	cancel_delayed_work_sync(&((struct hi6250_priv *)data)->bc_work);
+}
+
+/* Optional: errors leave the PHY working without charger detection. */
+static void hi6250_bc12_probe(struct hi6250_priv *priv)
+{
+	struct power_supply_config cfg = {
+		.drv_data = priv,
+		.supplied_to = hi6250_bc12_supplicants,
+		.num_supplicants = ARRAY_SIZE(hi6250_bc12_supplicants),
+	};
+	struct device *dev = priv->dev;
+
+	if (!device_property_read_bool(dev, "hisilicon,bc12-charger-detect"))
+		return;
+	priv->pmu = syscon_regmap_lookup_by_phandle(dev->of_node, "hisilicon,pmic-syscon");
+	if (IS_ERR(priv->pmu)) {
+		dev_err(dev, "bc12: no hisilicon,pmic-syscon: detection off\n");
+		return;
+	}
+	INIT_DELAYED_WORK(&priv->bc_work, hi6250_bc12_work);
+	priv->psy = devm_power_supply_register(dev, &hi6250_bc12_desc, &cfg);
+	if (IS_ERR(priv->psy)) {
+		dev_err(dev, "bc12: power_supply: %ld: detection off\n", PTR_ERR(priv->psy));
+		return;
+	}
+	if (devm_add_action_or_reset(dev, hi6250_bc12_stop, priv))
+		return;
+	queue_delayed_work(system_freezable_power_efficient_wq, &priv->bc_work,
+			   msecs_to_jiffies(BC12_POLL_MS));
+	dev_info(dev, "bc12: charger detection on (VBUS: PMIC 0x06 bit 1, poll %d ms)\n", BC12_POLL_MS);
+}
+
 static const struct phy_ops hi6250_phy_ops = {
 	.init		= hi6250_phy_start,
 	.exit		= hi6250_phy_exit,
@@ -196,6 +454,7 @@ static int hi6250_phy_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	priv->dev = dev;
+	mutex_init(&priv->lock);
 	priv->pctrl = syscon_regmap_lookup_by_phandle(dev->of_node,
 					"hisilicon,pctrl-syscon");
 	if (IS_ERR(priv->pctrl)) {
@@ -245,7 +504,9 @@ static int hi6250_phy_probe(struct platform_device *pdev)
 	if (IS_ERR(priv->rst_hclk))
     return dev_err_probe(dev, PTR_ERR(priv->rst_hclk),
                          "failed to get hclk reset\n");
-  
+
+	hi6250_bc12_probe(priv);
+
 	phy = devm_phy_create(dev, NULL, &hi6250_phy_ops);
 	if (IS_ERR(phy))
 		return PTR_ERR(phy);

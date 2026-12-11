@@ -17,10 +17,12 @@ config PHY_HI6250_USB
 	tristate "hi6250 USB PHY support"
 	depends on (ARCH_HISI && ARM64) || COMPILE_TEST
 	depends on HAS_IOMEM
+	depends on POWER_SUPPLY
 	select GENERIC_PHY
 	select MFD_SYSCON
 	help
-	  Enable this to support the HISILICON HI6250 USB PHY.
+	  Enable this to support the HISILICON HI6250 USB PHY, with optional
+	  BC1.2 charger detection (SDP/CDP/DCP) reported as a power supply.
 
 	  To compile this driver as a module, choose M here.
 
