@@ -36,7 +36,7 @@
  * stock JEITA rows (huawei_charger temp_para): below 0 C and above 50 C no charging, 40..50 C CV 4100,
  * 0..40 C the configured CV. ICHG stays 700 mA (P5 below), at or below every stock row. A stricter row is left
  * only 3 C past its edge (stock hysteresis). Without a temperature the CV is 4100 (P2). The software
- * OVP follows the CV: off above CV + 50 mV, on again below CV - 100 mV.
+ * OVP follows the CV: off above CV + 50 mV (two passes in a row), on again below CV - 100 mV.
  *
  * "P5": with "hisilicon,charge-current-microamp" and IIN 2000 mA, ICHG in the 10..40 C row is that value,
  * clamped to 700..1600 mA (stock ichg_ac 2100 mA less the up to 400 mA the stock bias loop trims off the
@@ -45,8 +45,28 @@
  * 40..50 C 700 mA (stock 2100), no temperature 700 mA, battery below 3400 mV 700 mA (stock vbat_para
  * 1950) until 3500 mV, and 700 mA from 38.0 C in the 10..40 C row until below 35.0 C. Without the
  * property ICHG is 700 mA everywhere (P2/P4).
+ *
+ * "R" (24/7 robustness, docs/mainline-power.md):
+ *  - Every pass reads the latched chip events (IRQ0-2 0x0c-0x0e, WATCHDOG_IRQ 0x0f), logs them decoded
+ *    (a repeat of the same set at most every 10 min) and clears them (write-1-to-clear, as the vendor
+ *    irq_work does), so a second event is visible too. HEALTH reports them for 10 min.
+ *  - Every chg_en 1 -> 0 change is logged with its reason: one the driver writes (OVP, temperature,
+ *    I2C error, apply failure, restart, stop) or one the chip makes (default mode after a VBUS loss or
+ *    an I2C watchdog expiry).
+ *  - Stalled charger: chg_en 1 and VBUS, but chgstate 0 (e.g. the 12 h fast-charge safety timer
+ *    expired, IRQ1 chg_fast_fault) or chgstate 3 with the battery CV - 150 mV or lower, for two passes.
+ *    The loop restarts charging (chg_en 0, 100 ms, 1: the stock "resume charging" sequence) only once
+ *    the battery is below CV - 100 mV, at most every 30 min, and never after a pre-/trickle-charge
+ *    timer fault. The timer still bounds every continuous charge; a restart needs a real discharge.
+ *  - HW termination is enabled only near CV (battery above CV - 100 mV) and outside input-current-limit
+ *    and thermal regulation (stock hi6523_set_term_enable()); otherwise a current cut by the input
+ *    limit could end the charge early.
+ *  - Charge limit: constant_charge_voltage is writable (3900..4400 mV, 50 mV steps). The CV used is
+ *    the lower of that and the JEITA row's, so userspace can only lower it (battery longevity).
+ *  - After a system resume the loop runs at once (the 40 s chip watchdog may have expired meanwhile).
  */
 #include <linux/bitfield.h>
+#include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -56,6 +76,9 @@
 #define HI6523_CHIP_VERSION_4	0x04
 #define HI6523_STATUS0		0x06
 #define HI6523_STATUS1		0x07
+#define HI6523_IRQ0		0x0c
+#define HI6523_IRQ1		0x0d
+#define HI6523_IRQ2		0x0e
 #define HI6523_WDT_IRQ		0x0f
 #define HI6523_BUCK_REG0	0x60
 #define HI6523_CHG_REG0		0x90
@@ -71,14 +94,31 @@
 #define STATUS0_BUCK_OK		BIT(7)
 #define STATUS0_CHGSTATE	GENMASK(5, 4)
 #define STATUS0_CHGSTATE_DONE	3
+#define STATUS0_ACL		BIT(3)	/* input current limit regulation */
+#define STATUS0_DPM		BIT(2)	/* input voltage regulation */
+#define STATUS0_THERM		BIT(1)	/* die thermal regulation */
 #define CHG_REG0_CHG_EN		BIT(5)
+#define CHG_REG4_TERM_EN	BIT(2)
 #define LOGIC_CTRL_HIZ		BIT(0)
+/* Latched events (vendor soc_schargerV300_interface.h IRQ0/IRQ1/IRQ2, write 1 to clear) */
+#define IRQ0_OTMP_140		BIT(0)
+#define IRQ0_OCP_SCP		(BIT(3) | BIT(4) | BIT(6) | BIT(7))	/* otg ocp/scp, buck ocp/scp */
+#define IRQ1_REGN_OCP		BIT(0)
+#define IRQ1_VBAT_OVP		BIT(1)
+#define IRQ1_VBUS_UVP		BIT(2)
+#define IRQ1_VBUS_OVP		BIT(3)
+#define IRQ1_SYS_OCP		BIT(4)
+#define IRQ1_FAST_FAULT		BIT(5)	/* fast-charge safety timer [I] */
+#define IRQ1_PRE_FAULT		BIT(6)
+#define IRQ1_TRI_FAULT		BIT(7)
+#define WDT_IRQ_EXPIRED		BIT(0)
 
 struct hi6523 {
 	struct device *dev;
 	struct regmap *map;
 	struct power_supply *psy;
 	bool managed;		/* P2 active */
+	bool dt_managed;	/* "hisilicon,managed-charging" */
 	bool ovp;		/* software OVP tripped: chg_en held 0 until below the release level */
 	bool temp_hold;		/* P4: battery too cold or too hot: chg_en held 0 */
 	int band;		/* P4: JEITA row (enum hi6523_jeita) */
@@ -93,6 +133,23 @@ struct hi6523 {
 	unsigned int start_tries;
 	unsigned int fails;	/* consecutive failed loop passes (I2C error or readback mismatch) */
 	bool no_vbus;		/* VBUS absent on the last pass: re-apply once it returns */
+	/* R: robustness */
+	bool chg_en;		/* chg_en as last read or written */
+	bool ovp_fault;		/* the software OVP tripped while charging (not a start-up "full" hold) */
+	bool cv_lowered;	/* userspace lowered the CV: an OVP trip is the expected hold, not a fault */
+	unsigned int ovp_hits;	/* consecutive passes above CV + 50 mV */
+	int cv_user_mv;		/* charge limit from constant_charge_voltage, 0 = none */
+	bool cv_dirty;		/* cv_user_mv changed: re-apply */
+	unsigned int stall;	/* consecutive stalled passes (chg_en 1, VBUS, not charging) */
+	bool stall_told;
+	u8 irq1_seen;		/* IRQ1 bits since charging last ran */
+	unsigned int restarts;
+	unsigned long last_restart;
+	unsigned int ev_bits;	/* last logged event set (IRQ0 | IRQ1 << 8 | IRQ2 << 16 | WDT << 24) */
+	unsigned int ev_repeats;
+	unsigned long ev_logged;
+	int ev_health;		/* POWER_SUPPLY_HEALTH_* of the last fault event, held P2_EVENT_HOLD */
+	unsigned long ev_time;
 	struct delayed_work work;
 	struct delayed_work start;
 };
@@ -116,6 +173,13 @@ static struct hi6523_field p2_fields[] = {
 #define P2_OVP_RELEASE_MV 100	/* on again below CV - 100 mV (4000 at CV 4100) */
 #define P2_VMIN_MV	3300
 #define P2_PERIOD	(10 * HZ)
+#define P2_OVP_PASSES	2	/* software OVP: consecutive passes above CV + 50 mV */
+#define P2_RECHG_MV	100	/* restart a stalled charger only below CV - 100 mV */
+#define P2_DONE_RECHG_MV 150	/* "done" with the battery this far below CV: HW recharge missed */
+#define P2_STALL_PASSES	2
+#define P2_RESTART_GAP	(30 * 60 * HZ)
+#define P2_EVENT_HOLD	(10 * 60 * HZ)	/* HEALTH shows a latched fault this long; same-set log repeat */
+#define P2_CV_USER_MIN_MV 3900
 #define P2_ICHG_MA	700	/* stock 0..5 C row, the lowest non-zero stock ICHG */
 #define P5_ICHG_MAX_MA	1600	/* stock ichg_ac 2100 - 400 mA bias margin */
 #define P5_ICHG_COOL_MA	1000	/* 5..10 C (stock 2000) */
@@ -148,10 +212,14 @@ static bool hi6523_never(struct device *dev, unsigned int reg)
 	return false;
 }
 
-/* Managed mode: only the P2 registers and the watchdog kick are writable. */
+/*
+ * Managed mode: only the P2 registers, the watchdog kick and (R) the write-1-to-clear event latches
+ * 0x0c-0x0f are writable. The event IRQ line (ao gpio22 line 4) is not used by Linux.
+ */
 static bool hi6523_p2_writeable(struct device *dev, unsigned int reg)
 {
-	return reg == 0x60 || (reg >= 0x90 && reg <= 0x94) || reg == HI6523_WDT_RST || reg == HI6523_WDT_CTRL;
+	return reg == 0x60 || (reg >= 0x90 && reg <= 0x94) || reg == HI6523_WDT_RST || reg == HI6523_WDT_CTRL ||
+	       (reg >= HI6523_IRQ0 && reg <= HI6523_WDT_IRQ);
 }
 
 static const struct regmap_config hi6523_regmap = {
@@ -213,6 +281,25 @@ static int hi6523_read(struct hi6523 *c, unsigned int reg, unsigned int *v)
 	return ret;
 }
 
+/* R: the most important active condition; a latched chip fault counts for P2_EVENT_HOLD. */
+static int hi6523_health(struct hi6523 *c)
+{
+	int ev = READ_ONCE(c->ev_health);
+
+	if (READ_ONCE(c->temp_hold))
+		return READ_ONCE(c->band) == J_COLD ? POWER_SUPPLY_HEALTH_COLD : POWER_SUPPLY_HEALTH_OVERHEAT;
+	if (READ_ONCE(c->ovp_fault))
+		return POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+	if (READ_ONCE(c->stall) >= P2_STALL_PASSES &&
+	    (READ_ONCE(c->irq1_seen) & (IRQ1_FAST_FAULT | IRQ1_PRE_FAULT | IRQ1_TRI_FAULT)))
+		return POWER_SUPPLY_HEALTH_SAFETY_TIMER_EXPIRE;
+	if (READ_ONCE(c->fails))
+		return POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
+	if (ev > POWER_SUPPLY_HEALTH_GOOD && time_before(jiffies, READ_ONCE(c->ev_time) + P2_EVENT_HOLD))
+		return ev;
+	return POWER_SUPPLY_HEALTH_GOOD;
+}
+
 static const enum power_supply_property hi6523_props[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_STATUS,
@@ -243,12 +330,18 @@ static int hi6523_get_property(struct power_supply *psy, enum power_supply_prope
 			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 		else if (FIELD_GET(STATUS0_CHGSTATE, s0) == STATUS0_CHGSTATE_DONE)
 			val->intval = POWER_SUPPLY_STATUS_FULL;
+		else if (READ_ONCE(c->managed) && READ_ONCE(c->ovp) && !READ_ONCE(c->ovp_fault))
+			val->intval = POWER_SUPPLY_STATUS_FULL;	/* held: at or above the charge limit */
 		else if (!(r & CHG_REG0_CHG_EN) || !FIELD_GET(STATUS0_CHGSTATE, s0))
 			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
 		else
 			val->intval = POWER_SUPPLY_STATUS_CHARGING;
 		return 0;
 	case POWER_SUPPLY_PROP_HEALTH:
+		if (READ_ONCE(c->managed)) {
+			val->intval = hi6523_health(c);
+			return 0;
+		}
 		ret = hi6523_read(c, HI6523_WDT_IRQ, &s1);
 		if (!ret)
 			val->intval = (s1 & BIT(0)) ? POWER_SUPPLY_HEALTH_WATCHDOG_TIMER_EXPIRE :
@@ -274,12 +367,44 @@ static int hi6523_get_property(struct power_supply *psy, enum power_supply_prope
 	}
 }
 
+/*
+ * R: charge limit. constant_charge_voltage takes 3900000..4400000 uV (rounded down to 50 mV); the
+ * loop uses the lower of it and the JEITA row's CV, so a write can only lower the CV.
+ */
+static int hi6523_set_property(struct power_supply *psy, enum power_supply_property psp,
+			       const union power_supply_propval *val)
+{
+	struct hi6523 *c = power_supply_get_drvdata(psy);
+	int mv = val->intval / 1000;
+
+	if (psp != POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE || !c->dt_managed)
+		return -EINVAL;
+	if (mv < P2_CV_USER_MIN_MV || mv > P4_CV_MAX_MV)
+		return -ERANGE;
+	mv = mv / 50 * 50;
+	dev_info(c->dev, "managed: charge limit %d mV requested (CV = min(limit, JEITA row CV))\n", mv);
+	WRITE_ONCE(c->cv_user_mv, mv);
+	WRITE_ONCE(c->cv_dirty, true);
+	if (READ_ONCE(c->managed))
+		mod_delayed_work(system_wq, &c->work, 0);
+	return 0;
+}
+
+static int hi6523_property_is_writeable(struct power_supply *psy, enum power_supply_property psp)
+{
+	struct hi6523 *c = power_supply_get_drvdata(psy);
+
+	return psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE && c->dt_managed;
+}
+
 static const struct power_supply_desc hi6523_desc = {
 	.name		= "charger",
 	.type		= POWER_SUPPLY_TYPE_USB,
 	.properties	= hi6523_props,
 	.num_properties	= ARRAY_SIZE(hi6523_props),
 	.get_property	= hi6523_get_property,
+	.set_property	= hi6523_set_property,
+	.property_is_writeable = hi6523_property_is_writeable,
 };
 
 static int hi6523_battery_mv(void)
@@ -335,12 +460,16 @@ static int hi6523_jeita_next(int cur, int dc)
 	return n;
 }
 
-/* Take a JEITA row: its CV goes into the P2 field table, its hold into temp_hold. */
+/* Take a JEITA row: its CV (or a lower userspace limit) goes into the P2 field table, its hold into temp_hold. */
 static void hi6523_jeita_set(struct hi6523 *c, int row)
 {
+	int user = READ_ONCE(c->cv_user_mv);
+
 	c->band = row;
 	c->temp_hold = row == J_COLD || row == J_HOT;
 	c->cv_mv = (row >= J_0_5 && row <= J_NORMAL) ? c->cv_max_mv : P2_CV_MV;
+	if (user && user < c->cv_mv)
+		c->cv_mv = user;
 	p2_fields[1].val = (((c->cv_mv - 3800) / 50) << 3) | 4;	/* CV code, iterm 300 mA */
 }
 
@@ -390,11 +519,18 @@ static bool hi6523_ichg_update(struct hi6523 *c, int mv)
 	return true;
 }
 
+/* R: every chg_en 1 -> 0 the driver makes goes through here (or p2_apply), with its reason. */
 static int hi6523_chg_off(struct hi6523 *c, const char *why)
 {
 	int ret = regmap_update_bits(c->map, HI6523_CHG_REG0, CHG_REG0_CHG_EN, 0);
 
-	dev_warn(c->dev, "managed: chg_en = 0 (%s)%s\n", why, ret ? ": write failed" : "");
+	if (c->chg_en || ret || !c->fails)
+		dev_warn(c->dev, "managed: chg_en %d -> 0 (%s)%s vbat=%d mV\n", c->chg_en, why,
+			 ret ? ": write failed" : "", hi6523_battery_mv());
+	else
+		dev_dbg(c->dev, "managed: chg_en 0 -> 0 (%s)\n", why);
+	if (!ret)
+		c->chg_en = false;
 	return ret;
 }
 
@@ -407,14 +543,15 @@ static int hi6523_p2_field(struct hi6523 *c, const struct hi6523_field *f)
 	if (ret)
 		return ret;
 	if ((v & f->mask) != f->val) {
-		dev_err(c->dev, "managed: %s: reg 0x%02x = 0x%02x, want 0x%02x under 0x%02x\n",
-			f->name, f->reg, v, f->val, f->mask);
+		dev_err_ratelimited(c->dev, "managed: %s: reg 0x%02x = 0x%02x, want 0x%02x under 0x%02x\n",
+				    f->name, f->reg, v, f->val, f->mask);
 		return -EIO;
 	}
 	return 0;
 }
 
-static int hi6523_p2_apply(struct hi6523 *c, bool enable)
+/* All P2 fields; chg_en ends at @enable. @hold names the reason when that turns charging off. */
+static int hi6523_p2_apply(struct hi6523 *c, bool enable, const char *hold)
 {
 	unsigned int i, n = ARRAY_SIZE(p2_fields) - (enable ? 0 : 1);
 	int ret;
@@ -426,6 +563,9 @@ static int hi6523_p2_apply(struct hi6523 *c, bool enable)
 			return ret;
 		}
 	}
+	if (!enable && c->chg_en)
+		dev_warn(c->dev, "managed: chg_en 1 -> 0 (held: %s) vbat=%d mV\n", hold, hi6523_battery_mv());
+	c->chg_en = enable;
 	return 0;
 }
 
@@ -443,24 +583,176 @@ static bool hi6523_p2_holds(struct hi6523 *c)
 
 static void hi6523_p2_log(struct hi6523 *c, const char *tag)
 {
-	unsigned int r[7] = {}, regs[7] = { 0x92, 0x91, 0x93, 0x94, 0x60, 0xe9, 0x90 }, i;
+	unsigned int r[8] = {}, regs[8] = { 0x92, 0x91, 0x93, 0x94, 0x60, 0xe9, 0x90, 0x06 }, i;
 
-	for (i = 0; i < 7; i++)
+	for (i = 0; i < 8; i++)
 		regmap_read(c->map, regs[i], &r[i]);
-	dev_info(c->dev, "managed (%s): 92=%02x 91=%02x 93=%02x 94=%02x 60=%02x e9=%02x 90=%02x vbat=%d mV temp=%s%d.%d C jeita=%s cv=%d mV ichg=%d mA%s%s\n",
+	dev_info(c->dev, "managed (%s): 92=%02x 91=%02x 93=%02x 94=%02x 60=%02x e9=%02x 90=%02x vbat=%d mV temp=%s%d.%d C jeita=%s cv=%d mV 06=%02x ichg=%d mA%s%s\n",
 		 tag, r[0], r[1], r[2], r[3], r[4], r[5], r[6], hi6523_battery_mv(),
 		 c->temp_dc < 0 && c->temp_dc != INT_MIN ? "-" : "",
 		 c->temp_dc == INT_MIN ? 0 : abs(c->temp_dc) / 10, c->temp_dc == INT_MIN ? 0 : abs(c->temp_dc) % 10,
-		 jeita_name[c->band], c->cv_mv, c->ichg_ma, c->warm ? " (warm)" : "",
+		 jeita_name[c->band], c->cv_mv, r[7], c->ichg_ma, c->warm ? " (warm)" : "",
 		 c->vbat_low ? " (vbat low)" : "");
+}
+
+/*
+ * R: HW termination only near CV and outside input-current-limit and thermal regulation (stock
+ * hi6523_set_term_enable() CHG_TERM_ABLE_STATE): a current cut by the input limit must not end the
+ * charge at a low state of charge. Not DPM: on the 24/7 adapter STATUS0 shows DPM all the time [V,
+ * 06=a4 in 36/36 samples 2026-12-11], so it would disable termination and hold the pack at CV.
+ */
+static bool hi6523_term_want(struct hi6523 *c, unsigned int s0, int mv)
+{
+	return mv > c->cv_mv - P2_RECHG_MV && !(s0 & (STATUS0_ACL | STATUS0_THERM));
+}
+
+static void hi6523_term_update(struct hi6523 *c, unsigned int s0, int mv)
+{
+	bool want = hi6523_term_want(c, s0, mv);
+	unsigned int v;
+
+	p2_fields[4].val = want ? CHG_REG4_TERM_EN : 0;
+	if (regmap_read(c->map, HI6523_CHG_REG4, &v) || (v & CHG_REG4_TERM_EN) == p2_fields[4].val)
+		return;
+	/* only this field: a full re-apply would toggle chg_en */
+	if (!hi6523_p2_field(c, &p2_fields[4]))
+		dev_dbg(c->dev, "managed: HW termination %s (STATUS0 0x%02x, vbat %d mV)\n",
+			want ? "on" : "off", s0, mv);
+}
+
+/* Event bits: IRQ0 0..7, IRQ1 8..15, IRQ2 16..23, WATCHDOG_IRQ 24. */
+#define EV_IRQ1(b)	((b) << 8)
+#define EV_WDT(b)	((b) << 24)
+static const char * const hi6523_ev_names[32] = {
+	"otmp_140", "otg_ovp", "otg_uvp", "otg_ocp", "otg_scp", "otmp_jreg", "buck_ocp", "buck_scp",
+	"regn_ocp", "vbat_ovp", "vbus_uvp", "vbus_ovp", "sys_ocp", "fast_timer", "pre_timer", "tri_timer",
+	"bat_ltmp", "bat_htmp", [24] = "i2c_watchdog",
+};
+
+/* R: read, decode, log and clear the latched chip events. Returns the set (0: none or a read error). */
+static unsigned int hi6523_events(struct hi6523 *c)
+{
+	unsigned int v[4], i, bits = 0;
+	int health = POWER_SUPPLY_HEALTH_GOOD, n = 0;
+	char names[192];
+
+	for (i = 0; i < 4; i++) {
+		if (regmap_read(c->map, HI6523_IRQ0 + i, &v[i]))
+			return 0;
+		bits |= (v[i] & 0xff) << (8 * i);
+	}
+	if (!bits)
+		return 0;
+	for (i = 0; i < 4; i++)
+		if (v[i])
+			regmap_write(c->map, HI6523_IRQ0 + i, v[i]);	/* write 1 to clear (vendor irq_work) */
+	c->irq1_seen |= v[1];
+
+	if (v[3] & WDT_IRQ_EXPIRED)
+		health = POWER_SUPPLY_HEALTH_WATCHDOG_TIMER_EXPIRE;
+	if ((v[0] & IRQ0_OCP_SCP) || (v[1] & (IRQ1_REGN_OCP | IRQ1_SYS_OCP)))
+		health = POWER_SUPPLY_HEALTH_OVERCURRENT;
+	if (v[1] & (IRQ1_FAST_FAULT | IRQ1_PRE_FAULT | IRQ1_TRI_FAULT))
+		health = POWER_SUPPLY_HEALTH_SAFETY_TIMER_EXPIRE;
+	if (v[0] & IRQ0_OTMP_140)
+		health = POWER_SUPPLY_HEALTH_OVERHEAT;
+	if (v[1] & (IRQ1_VBAT_OVP | IRQ1_VBUS_OVP))
+		health = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+	if (health != POWER_SUPPLY_HEALTH_GOOD) {
+		WRITE_ONCE(c->ev_health, health);
+		WRITE_ONCE(c->ev_time, jiffies);
+	}
+
+	/* e.g. otmp_jreg every pass while the die is in thermal regulation: one line per 10 min */
+	if (bits == c->ev_bits && time_before(jiffies, c->ev_logged + P2_EVENT_HOLD)) {
+		c->ev_repeats++;
+		return bits;
+	}
+	names[0] = 0;
+	for (i = 0; i < 32; i++)
+		if (bits & BIT(i))
+			n += scnprintf(names + n, sizeof(names) - n, " %s",
+				       hi6523_ev_names[i] ? hi6523_ev_names[i] : "?");
+	dev_warn(c->dev, "managed: chip events IRQ0=%02x IRQ1=%02x IRQ2=%02x WDT=%02x:%s (cleared; previous set repeated %u time(s))\n",
+		 v[0], v[1], v[2], v[3], names, c->ev_repeats);
+	c->ev_bits = bits;
+	c->ev_repeats = 0;
+	c->ev_logged = jiffies;
+	return bits;
+}
+
+/* R: log a chg_en 1 -> 0 change the chip made by itself (default mode), with the likely cause. */
+static void hi6523_track_chg_en(struct hi6523 *c, unsigned int s0, unsigned int r0, unsigned int ev)
+{
+	bool now = r0 & CHG_REG0_CHG_EN;
+
+	if (c->chg_en && !now)
+		dev_warn(c->dev, "managed: chg_en 1 -> 0 by the chip (%s; STATUS0 0x%02x events 0x%08x) vbat=%d mV\n",
+			 (ev & EV_WDT(WDT_IRQ_EXPIRED)) ? "I2C watchdog expired: default mode" :
+			 (!(s0 & STATUS0_BUCK_OK) || (ev & EV_IRQ1(IRQ1_VBUS_UVP))) ? "VBUS lost: default mode" :
+			 "cause unknown", s0, ev, hi6523_battery_mv());
+	c->chg_en = now;
+}
+
+/* R: chg_en 1 with VBUS, but the chip is not charging (and not because the driver holds it). */
+static bool hi6523_stalled_now(struct hi6523 *c, unsigned int s0, unsigned int r0, int mv)
+{
+	int st = FIELD_GET(STATUS0_CHGSTATE, s0);
+
+	if (!(r0 & CHG_REG0_CHG_EN) || c->ovp || c->temp_hold)
+		return false;
+	return st == 0 || (st == STATUS0_CHGSTATE_DONE && mv > 0 && mv < c->cv_mv - P2_DONE_RECHG_MV);
+}
+
+/*
+ * R: restart a stalled charger (chg_en 0, 100 ms, 1: stock's "resume charging"), but only once the
+ * battery is below CV - 100 mV, at most every 30 min, and never after a pre-/trickle-charge timer
+ * fault (a battery that does not take charge). Whether the toggle re-arms the safety timer is [G]:
+ * if it does not, the log shows a restart every 30 min with "chgstate 0" right after it.
+ */
+static void hi6523_restart(struct hi6523 *c, unsigned int s0, int mv)
+{
+	u8 f = c->irq1_seen;
+	int st = FIELD_GET(STATUS0_CHGSTATE, s0);
+	const char *why = (f & IRQ1_FAST_FAULT) ? "fast-charge safety timer expired" :
+			  (f & IRQ1_PRE_FAULT) ? "pre-charge timer expired" :
+			  (f & IRQ1_TRI_FAULT) ? "trickle-charge timer expired" :
+			  st == STATUS0_CHGSTATE_DONE ? "done, but the chip did not recharge" :
+			  "chgstate 0, cause unknown";
+	bool bad = f & (IRQ1_PRE_FAULT | IRQ1_TRI_FAULT);
+	bool low = mv > 0 && mv < c->cv_mv - P2_RECHG_MV;
+	bool gap = !c->restarts || time_after(jiffies, c->last_restart + P2_RESTART_GAP);
+
+	if (bad || !low || !gap) {
+		if (!c->stall_told)
+			dev_warn(c->dev, "managed: charging stopped: %s (STATUS0 0x%02x IRQ1 0x%02x) vbat=%d mV: %s\n",
+				 why, s0, f, mv,
+				 bad ? "not restarting (pre-/trickle-charge fault: check the battery)" :
+				 !low ? "near CV: restart once below CV - 100 mV" : "restart rate limit (30 min)");
+		c->stall_told = true;
+		return;
+	}
+	c->restarts++;
+	c->last_restart = jiffies;
+	dev_warn(c->dev, "managed: charging stopped: %s (STATUS0 0x%02x IRQ1 0x%02x) vbat=%d mV < %d mV: restart #%u\n",
+		 why, s0, f, mv, c->cv_mv - P2_RECHG_MV, c->restarts);
+	if (hi6523_chg_off(c, "restart: toggling chg_en"))
+		return;
+	msleep(100);
+	if (hi6523_p2_field(c, &p2_fields[ARRAY_SIZE(p2_fields) - 1]))
+		return;		/* chg_en stays 0: the next pass sees it and re-applies */
+	c->chg_en = true;
+	c->irq1_seen = 0;
+	c->stall = 0;
+	c->stall_told = false;
 }
 
 static void hi6523_p2_work(struct work_struct *w)
 {
 	struct hi6523 *c = container_of(to_delayed_work(w), struct hi6523, work);
-	unsigned int s0, r0;
+	unsigned int s0, r0, ev;
 	bool row_changed = false, ichg_changed, en;
-	int mv, row;
+	int mv, row, st, old_cv;
 
 	if (!c->managed)
 		return;
@@ -471,6 +763,8 @@ static void hi6523_p2_work(struct work_struct *w)
 			hi6523_chg_off(c, "I2C error, retrying every 10 s");
 		goto again;
 	}
+	ev = hi6523_events(c);
+	hi6523_track_chg_en(c, s0, r0, ev);
 	/*
 	 * No VBUS (unplug, adapter or cable dropout): the chip falls back to its default mode (watchdog off,
 	 * chg_en 0) and does not keep a 0xe9 write in that state, so a re-apply now only fails readback
@@ -478,32 +772,54 @@ static void hi6523_p2_work(struct work_struct *w)
 	 * first pass with VBUS back.
 	 */
 	if (!(s0 & STATUS0_BUCK_OK)) {
+		if (!c->no_vbus && c->psy)
+			power_supply_changed(c->psy);
 		if (!c->no_vbus)
 			dev_info(c->dev, "managed: no VBUS (STATUS0 0x%02x): waiting for it\n", s0);
 		c->no_vbus = true;
+		c->stall = 0;
 		goto again;
 	}
 	if (c->no_vbus) {
 		c->no_vbus = false;
 		dev_info(c->dev, "managed: VBUS back (STATUS0 0x%02x)\n", s0);
+		if (c->psy)
+			power_supply_changed(c->psy);
 	}
 	c->temp_dc = hi6523_battery_temp_dc();
 	row = hi6523_jeita_next(c->band, c->temp_dc);
-	if (row != c->band) {
+	if (row != c->band || READ_ONCE(c->cv_dirty)) {
+		WRITE_ONCE(c->cv_dirty, false);
+		old_cv = c->cv_mv;
 		hi6523_jeita_set(c, row);
+		if (c->cv_mv < old_cv && READ_ONCE(c->cv_user_mv) == c->cv_mv)
+			c->cv_lowered = true;
 		row_changed = true;
 	}
 	mv = hi6523_battery_mv();
+	/* software OVP: two passes in a row (stock debounces its VBAT OVP too) */
 	if (mv > c->cv_mv + P2_OVP_MARGIN_MV && (r0 & CHG_REG0_CHG_EN)) {
-		c->ovp = true;
-		hi6523_chg_off(c, "battery above CV + 50 mV");
-	} else if (c->ovp && mv > 0 && mv < c->cv_mv - P2_OVP_RELEASE_MV) {
-		c->ovp = false;
-		dev_info(c->dev, "managed: battery %d mV < %d mV, charging again\n", mv,
-			 c->cv_mv - P2_OVP_RELEASE_MV);
+		if (++c->ovp_hits >= P2_OVP_PASSES) {
+			c->ovp = true;
+			c->ovp_fault = !c->cv_lowered;
+			c->ovp_hits = 0;
+			hi6523_chg_off(c, c->cv_lowered ? "battery above the lowered charge limit + 50 mV" :
+				       "battery above CV + 50 mV (software OVP)");
+			r0 &= ~CHG_REG0_CHG_EN;
+		}
+	} else {
+		c->ovp_hits = 0;
+		if (c->ovp && mv > 0 && mv < c->cv_mv - P2_OVP_RELEASE_MV) {
+			c->ovp = false;
+			c->ovp_fault = false;
+			c->cv_lowered = false;
+			dev_info(c->dev, "managed: battery %d mV < %d mV, charging again\n", mv,
+				 c->cv_mv - P2_OVP_RELEASE_MV);
+		}
 	}
 	ichg_changed = hi6523_ichg_update(c, mv);
 	en = !c->ovp && !c->temp_hold;
+	hi6523_term_update(c, s0, mv);
 	if (row_changed || ichg_changed || c->fails || !hi6523_p2_holds(c) || (en && !(r0 & CHG_REG0_CHG_EN)) ||
 	    (c->temp_hold && (r0 & CHG_REG0_CHG_EN))) {
 		/*
@@ -512,7 +828,8 @@ static void hi6523_p2_work(struct work_struct *w)
 		 */
 		if (!row_changed && !ichg_changed && c->fails < 2)
 			hi6523_p2_log(c, "drift, re-applying");
-		if (hi6523_p2_apply(c, en)) {
+		if (hi6523_p2_apply(c, en, c->temp_hold ? "battery temperature outside 0..50 C" :
+				    "battery at or above the charge limit")) {
 			/* p2_apply already set chg_en = 0; keep managing and retry on the next pass */
 			c->fails++;
 			goto again;
@@ -520,10 +837,25 @@ static void hi6523_p2_work(struct work_struct *w)
 		if (c->fails)
 			dev_info(c->dev, "managed: recovered after %u failed pass(es)\n", c->fails);
 		c->fails = 0;
+		c->stall = 0;
 		if (row_changed)
 			hi6523_p2_log(c, c->temp_hold ? "JEITA row applied, chg_en held 0" : "JEITA row applied");
 		else if (ichg_changed)
 			hi6523_p2_log(c, "ICHG applied");
+		goto again;
+	}
+	if (hi6523_stalled_now(c, s0, r0, mv)) {
+		if (++c->stall >= P2_STALL_PASSES)
+			hi6523_restart(c, s0, mv);
+	} else {
+		st = FIELD_GET(STATUS0_CHGSTATE, s0);
+		if (c->stall >= P2_STALL_PASSES)
+			dev_info(c->dev, "managed: charging again (STATUS0 0x%02x)\n", s0);
+		c->stall = 0;
+		c->stall_told = false;
+		/* charging (pre/fast) with no new IRQ1 event this pass: forget old timer causes */
+		if ((st == 1 || st == 2) && !(ev & EV_IRQ1(0xff)))
+			c->irq1_seen = 0;
 	}
 again:
 	schedule_delayed_work(&c->work, P2_PERIOD);
@@ -593,10 +925,13 @@ static void hi6523_p2_start(struct hi6523 *c, unsigned int s0)
 	c->ichg_max_ma = ua >= 2000000 ? clamp_t(int, ichg_ua / 1000, P2_ICHG_MA, P5_ICHG_MAX_MA) : P2_ICHG_MA;
 	c->ichg_max_ma = hi6523_ichg_ma(hi6523_ichg_code(c->ichg_max_ma));
 	hi6523_ichg_update(c, mv);
+	p2_fields[4].val = hi6523_term_want(c, s0, mv) ? CHG_REG4_TERM_EN : 0;
 	INIT_DELAYED_WORK(&c->work, hi6523_p2_work);
-	ret = hi6523_p2_apply(c, !c->ovp && !c->temp_hold);
+	ret = hi6523_p2_apply(c, !c->ovp && !c->temp_hold, "battery full at start");
 	if (ret) {
-		dev_err(c->dev, "managed: apply failed (%d): charging off, not managing\n", ret);
+		/* R: e.g. a VBUS glitch during the start; chg_en is 0. Never give up for good. */
+		dev_err(c->dev, "managed: apply failed (%d): charging off, retrying in 60 s\n", ret);
+		schedule_delayed_work(&c->start, 60 * HZ);
 		return;
 	}
 	c->managed = true;
@@ -621,8 +956,8 @@ static int hi6523_probe(struct i2c_client *client)
 		return -ENOMEM;
 	c->dev = dev;
 	i2c_set_clientdata(client, c);
-	c->map = devm_regmap_init_i2c(client, of_property_read_bool(dev->of_node, "hisilicon,managed-charging") ?
-				      &hi6523_regmap_p2 : &hi6523_regmap);
+	c->dt_managed = of_property_read_bool(dev->of_node, "hisilicon,managed-charging");
+	c->map = devm_regmap_init_i2c(client, c->dt_managed ? &hi6523_regmap_p2 : &hi6523_regmap);
 	if (IS_ERR(c->map))
 		return PTR_ERR(c->map);
 
@@ -694,12 +1029,25 @@ static void hi6523_shutdown(struct i2c_client *client)
 	}
 }
 
+/* R: s2idle stops the 10 s kicks; the chip watchdog may have dropped chg_en (40 s). Check at once. */
+static int hi6523_resume(struct device *dev)
+{
+	struct hi6523 *c = dev_get_drvdata(dev);
+
+	if (c && READ_ONCE(c->managed))
+		mod_delayed_work(system_wq, &c->work, 0);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(hi6523_pm, NULL, hi6523_resume);
+
 static struct i2c_driver hi6523_driver = {
 	.probe = hi6523_probe,
 	.shutdown = hi6523_shutdown,
 	.driver = {
 		.name = "hi6523-charger",
 		.of_match_table = hi6523_of_match,
+		.pm = pm_sleep_ptr(&hi6523_pm),
 	},
 };
 module_i2c_driver(hi6523_driver);

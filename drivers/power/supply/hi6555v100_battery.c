@@ -32,6 +32,11 @@
  * and interpolated like the vendor coul_core adc_to_temp(); hisilicon,ntc-compensation =
  * <uA decidegC>... (current descending) then subtracts the first entry whose current is <= |I|
  * (vendor coul_ntc_temperature_compensation()). The result is POWER_SUPPLY_PROP_TEMP.
+ *
+ * current_now is the instantaneous CURRENT register (it updates about once a second), current_avg the
+ * coulomb-counter average over ~120 s; both in uA, > 0 while charging. STATUS follows the "charger"
+ * supply (Charging / Full / Not charging) when there is one and it is online, Discharging when it is
+ * offline or the load takes more than 50 mA from the battery; otherwise the current decides as before.
  */
 #include <linux/devm-helpers.h>
 #include <linux/iio/consumer.h>
@@ -74,6 +79,9 @@
 #define NTC_MAX			32
 #define NTC_COMP_MAX		8
 #define TEMP_FAIL_MAX		3	/* consecutive failed reads before TEMP reports -ENODATA */
+#define AVG_SAMPLES		13	/* current_avg over the last 12 polls (~120 s), see hi6555v100_bat_update() */
+#define AVG_MIN_MS		30000
+#define STATUS_DISCHG_UA	50000	/* charger online, but the load takes this much from the battery */
 
 struct hi6555v100_bat {
 	struct device *dev;
@@ -98,6 +106,10 @@ struct hi6555v100_bat {
 	int soc;		/* milli-percent */
 	int capacity;		/* reported percent */
 	int i_avg_ua;		/* power_supply convention: > 0 charging */
+	/* CL_IN/CL_OUT history for i_avg_ua (ring, h_n valid entries, h_i next slot) */
+	ktime_t h_t[AVG_SAMPLES];
+	u32 h_in[AVG_SAMPLES], h_out[AVG_SAMPLES];
+	int h_n, h_i;
 	int ocv_uv;
 	int status;
 	int temp_dc;		/* 0.1 C */
@@ -234,12 +246,46 @@ static void hi6555v100_bat_read_temp(struct hi6555v100_bat *b, int ua)
 	mutex_unlock(&b->lock);
 }
 
+/* CL_IN/CL_OUT difference -> uAh (> 0 = net discharge), with the vendor a/b trim over @dt_ms. */
+static s64 coul_dq_uah(struct hi6555v100_bat *b, u32 in0, u32 out0, u32 in1, u32 out1, s64 dt_ms)
+{
+	/* u32 wrap-around differences */
+	s64 dq = div_s64(((s64)(u32)(out1 - out0) - (s64)(u32)(in1 - in0)) * CC_UAH_NUM, CC_UAH_DEN);
+
+	/* vendor hi6555v100_coul_calculate_cc_uah(): scale by a, offset b over time */
+	return div_s64(dq * b->c_a, 1000000) + div_s64((s64)b->c_b * dt_ms, 3600000);
+}
+
+/*
+ * Charger state for STATUS: the charger knows whether it charges; the battery current only says which
+ * way the net charge goes. "charger" is the hi6523-charger supply (the charger looks up "battery" the
+ * same way). Returns -ENODEV without one. Called outside b->lock (the charger reads I2C).
+ */
+static int hi6555v100_charger_state(int *online, int *status)
+{
+	struct power_supply *chg = power_supply_get_by_name("charger");
+	union power_supply_propval on, st;
+	int ret;
+
+	if (!chg)
+		return -ENODEV;
+	ret = power_supply_get_property(chg, POWER_SUPPLY_PROP_ONLINE, &on) ?:
+	      power_supply_get_property(chg, POWER_SUPPLY_PROP_STATUS, &st);
+	power_supply_put(chg);
+	if (!ret) {
+		*online = on.intval;
+		*status = st.intval;
+	}
+	return ret;
+}
+
 static void hi6555v100_bat_update(struct hi6555v100_bat *b)
 {
-	int uv, ua, ocv, soc_ocv, tau, status, old_cap, old_status;
+	int uv, ua, ocv, soc_ocv, tau, status, old_cap, old_status, chg_online = 0, chg_status = 0, o;
+	bool have_chg;
 	u32 cl_in, cl_out;
 	ktime_t now = ktime_get_boottime();
-	s64 dq_uah = 0, dt_ms;
+	s64 dq_uah = 0, dt_ms, win_ms;
 
 	if (coul_voltage_uv(b, &uv) || coul_current_ua(b, &ua) ||
 	    coul_read_le(b, COUL_CL_IN_0, 4, &cl_in) || coul_read_le(b, COUL_CL_OUT_0, 4, &cl_out)) {
@@ -250,6 +296,7 @@ static void hi6555v100_bat_update(struct hi6555v100_bat *b)
 	hi6555v100_bat_read_temp(b, ua);
 	ocv = uv - (int)div_s64((s64)ua * b->r_uohm, 1000000);
 	soc_ocv = ocv_to_mpct(b, ocv);
+	have_chg = !hi6555v100_charger_state(&chg_online, &chg_status);
 
 	mutex_lock(&b->lock);
 	old_cap = b->capacity;
@@ -261,16 +308,9 @@ static void hi6555v100_bat_update(struct hi6555v100_bat *b)
 			b->capacity = DIV_ROUND_CLOSEST(b->soc, MPCT);
 			b->have_state = true;
 		}
-		b->i_avg_ua = ua;
 	} else {
 		dt_ms = ktime_ms_delta(now, b->t_last);
-		/* u32 wrap-around differences; > 0 = net discharge */
-		dq_uah = div_s64(((s64)(u32)(cl_out - b->cl_out) - (s64)(u32)(cl_in - b->cl_in)) *
-				 CC_UAH_NUM, CC_UAH_DEN);
-		/* vendor hi6555v100_coul_calculate_cc_uah(): scale by a, offset b over time */
-		dq_uah = div_s64(dq_uah * b->c_a, 1000000) + div_s64((s64)b->c_b * dt_ms, 3600000);
-		if (dt_ms > 0)
-			b->i_avg_ua = -(int)div_s64(dq_uah * 3600000, dt_ms);
+		dq_uah = coul_dq_uah(b, b->cl_in, b->cl_out, cl_in, cl_out, dt_ms);
 		if (b->fcc_uah > 0)
 			b->soc -= (int)div_s64(dq_uah * 100 * MPCT, b->fcc_uah);
 		if (soc_ocv >= 0 && dt_ms > 0) {
@@ -286,7 +326,33 @@ static void hi6555v100_bat_update(struct hi6555v100_bat *b)
 	b->cl_out = cl_out;
 	b->t_last = now;
 
-	if (b->i_avg_ua > STATUS_DEADBAND_UA)
+	/*
+	 * current_avg: CL_IN/CL_OUT advance only every ~10.4 s [V, 2026-12-11], so a 10 s poll saw 0, 1 or 2
+	 * steps (and more after a late, starved poll): current_avg read 0, then 2-5x the real current, and
+	 * STATUS flapped between Charging and Not charging. Average over the oldest sample in a ~120 s ring
+	 * instead (one counter step is then <= 9 % of it); the instantaneous current until 30 s are covered.
+	 */
+	o = b->h_n == AVG_SAMPLES ? b->h_i : 0;
+	win_ms = b->h_n ? ktime_ms_delta(now, b->h_t[o]) : 0;
+	if (win_ms >= AVG_MIN_MS)
+		b->i_avg_ua = -(int)div_s64(coul_dq_uah(b, b->h_in[o], b->h_out[o], cl_in, cl_out, win_ms) *
+					    3600000, win_ms);
+	else
+		b->i_avg_ua = ua;
+	b->h_t[b->h_i] = now;
+	b->h_in[b->h_i] = cl_in;
+	b->h_out[b->h_i] = cl_out;
+	b->h_i = (b->h_i + 1) % AVG_SAMPLES;
+	if (b->h_n < AVG_SAMPLES)
+		b->h_n++;
+
+	if (have_chg && !chg_online)
+		status = POWER_SUPPLY_STATUS_DISCHARGING;
+	else if (have_chg && b->i_avg_ua < -STATUS_DISCHG_UA)
+		status = POWER_SUPPLY_STATUS_DISCHARGING;	/* the load exceeds the input */
+	else if (have_chg)
+		status = chg_status;		/* Charging, Full or Not charging */
+	else if (b->i_avg_ua > STATUS_DEADBAND_UA)
 		status = POWER_SUPPLY_STATUS_CHARGING;
 	else if (b->i_avg_ua < -STATUS_DEADBAND_UA)
 		status = POWER_SUPPLY_STATUS_DISCHARGING;
@@ -297,8 +363,9 @@ static void hi6555v100_bat_update(struct hi6555v100_bat *b)
 	b->status = status;
 	mutex_unlock(&b->lock);
 
-	dev_dbg(b->dev, "v=%d ocv=%d i=%d iavg=%d dq=%lld soc_ocv=%d soc=%d cap=%d\n",
-		uv, ocv, ua, b->i_avg_ua, dq_uah, soc_ocv, b->soc, b->capacity);
+	dev_dbg(b->dev, "v=%d ocv=%d i=%d iavg=%d dq=%lld soc_ocv=%d soc=%d cap=%d chg=%d/%d\n",
+		uv, ocv, ua, b->i_avg_ua, dq_uah, soc_ocv, b->soc, b->capacity, have_chg ? chg_online : -1,
+		chg_status);
 	if (old_cap != b->capacity || old_status != status)
 		power_supply_changed(b->psy);
 }
