@@ -79,6 +79,8 @@ struct hi6523 {
 	int cv_mv;		/* CV now */
 	unsigned int iin_code;
 	unsigned int start_tries;
+	unsigned int fails;	/* consecutive failed loop passes (I2C error or readback mismatch) */
+	bool no_vbus;		/* VBUS absent on the last pass: re-apply once it returns */
 	struct delayed_work work;
 	struct delayed_work start;
 };
@@ -398,9 +400,26 @@ static void hi6523_p2_work(struct work_struct *w)
 		return;
 	if (regmap_write(c->map, HI6523_WDT_RST, 1) || regmap_read(c->map, HI6523_STATUS0, &s0) ||
 	    regmap_read(c->map, HI6523_CHG_REG0, &r0)) {
-		hi6523_chg_off(c, "I2C error");
-		c->managed = false;
-		return;
+		/* Never give up for good: charging goes off (or the chip watchdog drops it); retry next pass. */
+		if (!c->fails++)
+			hi6523_chg_off(c, "I2C error, retrying every 10 s");
+		goto again;
+	}
+	/*
+	 * No VBUS (unplug, adapter or cable dropout): the chip falls back to its default mode (watchdog off,
+	 * chg_en 0) and does not keep a 0xe9 write in that state, so a re-apply now only fails readback
+	 * (seen 2026-12-11: that used to end managed charging until reboot). Write nothing; re-apply on the
+	 * first pass with VBUS back.
+	 */
+	if (!(s0 & STATUS0_BUCK_OK)) {
+		if (!c->no_vbus)
+			dev_info(c->dev, "managed: no VBUS (STATUS0 0x%02x): waiting for it\n", s0);
+		c->no_vbus = true;
+		goto again;
+	}
+	if (c->no_vbus) {
+		c->no_vbus = false;
+		dev_info(c->dev, "managed: VBUS back (STATUS0 0x%02x)\n", s0);
 	}
 	c->temp_dc = hi6523_battery_temp_dc();
 	row = hi6523_jeita_next(c->band, c->temp_dc);
@@ -418,18 +437,23 @@ static void hi6523_p2_work(struct work_struct *w)
 			 c->cv_mv - P2_OVP_RELEASE_MV);
 	}
 	en = !c->ovp && !c->temp_hold;
-	if (row_changed || !hi6523_p2_holds(c) || (en && (s0 & STATUS0_BUCK_OK) && !(r0 & CHG_REG0_CHG_EN)) ||
+	if (row_changed || c->fails || !hi6523_p2_holds(c) || (en && !(r0 & CHG_REG0_CHG_EN)) ||
 	    (c->temp_hold && (r0 & CHG_REG0_CHG_EN))) {
-		/* a JEITA row change, or e.g. a default-mode reset after a watchdog expiry: (re-)apply */
-		if (!row_changed)
+		/* a JEITA row change, a failed pass, or e.g. a default-mode reset (watchdog expiry, VBUS loss): (re-)apply */
+		if (!row_changed && c->fails < 2)
 			hi6523_p2_log(c, "drift, re-applying");
 		if (hi6523_p2_apply(c, en)) {
-			c->managed = false;
-			return;
+			/* p2_apply already set chg_en = 0; keep managing and retry on the next pass */
+			c->fails++;
+			goto again;
 		}
+		if (c->fails)
+			dev_info(c->dev, "managed: recovered after %u failed pass(es)\n", c->fails);
+		c->fails = 0;
 		if (row_changed)
 			hi6523_p2_log(c, c->temp_hold ? "JEITA row applied, chg_en held 0" : "JEITA row applied");
 	}
+again:
 	schedule_delayed_work(&c->work, P2_PERIOD);
 }
 
