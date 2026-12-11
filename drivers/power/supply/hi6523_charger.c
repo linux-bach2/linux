@@ -64,6 +64,11 @@
  *  - Charge limit: constant_charge_voltage is writable (3900..4400 mV, 50 mV steps). The CV used is
  *    the lower of that and the JEITA row's, so userspace can only lower it (battery longevity).
  *  - After a system resume the loop runs at once (the 40 s chip watchdog may have expired meanwhile).
+ *
+ * "P6" (stock weak-source step, hi6523_apply_dpm_policy()): the 5 V input DPM threshold is OTG_RESERVE2
+ * 0x8e bits 4:1, code 4 = 4675 mV here [V 0x8e = 0x48]. With the DCP input opt-in, charging enabled, the
+ * battery below 4000 mV and STATUS0 DPM for 3 passes, it goes to code 3 = 4460 mV with the CV capped at
+ * 4150 mV (stock's pair), and back to 4675 mV from 4050 mV, on VBUS loss, at stop and at shutdown.
  */
 #include <linux/bitfield.h>
 #include <linux/delay.h>
@@ -86,6 +91,8 @@
 #define HI6523_CHG_REG2		0x92
 #define HI6523_CHG_REG3		0x93
 #define HI6523_CHG_REG4		0x94
+#define HI6523_OTG_RES2		0x8e	/* OTG_RESERVE2: bits 4:1 = 5 V input DPM (VINDPM) code */
+#define OTG_RES2_5V_DPM		GENMASK(4, 1)
 #define HI6523_LOGIC_CTRL	0xa3
 #define HI6523_WDT_RST		0xe8
 #define HI6523_WDT_CTRL		0xe9
@@ -133,6 +140,8 @@ struct hi6523 {
 	unsigned int start_tries;
 	unsigned int fails;	/* consecutive failed loop passes (I2C error or readback mismatch) */
 	bool no_vbus;		/* VBUS absent on the last pass: re-apply once it returns */
+	bool vdpm_low;		/* P6: VINDPM 4460 mV (stock weak-source step), CV capped at 4150 */
+	unsigned int dpm_passes;	/* P6: consecutive passes with STATUS0 DPM set */
 	/* R: robustness */
 	bool chg_en;		/* chg_en as last read or written */
 	bool ovp_fault;		/* the software OVP tripped while charging (not a start-up "full" hold) */
@@ -184,6 +193,13 @@ static struct hi6523_field p2_fields[] = {
 #define P2_RESTART_GAP	(30 * 60 * HZ)
 #define P2_EVENT_HOLD	(10 * 60 * HZ)	/* HEALTH shows a latched fault this long; same-set log repeat */
 #define P2_CV_USER_MIN_MV 3900
+/* P6: stock hi6523_apply_dpm_policy() vterm_vdpm {4150 mV, 4460 mV, 3}, {4400, 4675, 4} */
+#define P6_VDPM_HI	(4 << 1)	/* 4675 mV, the chip default here [V 0x8e = 0x48] */
+#define P6_VDPM_LO	(3 << 1)	/* 4460 mV */
+#define P6_LO_CV_MV	4150
+#define P6_DPM_PASSES	3
+#define P6_LO_BELOW_MV	4000
+#define P6_HI_FROM_MV	4050
 #define P2_ICHG_MA	700	/* stock 0..5 C row, the lowest non-zero stock ICHG */
 #define P5_ICHG_MAX_MA	1600	/* stock ichg_ac 2100 - 400 mA bias margin */
 #define P5_ICHG_COOL_MA	1000	/* 5..10 C (stock 2000) */
@@ -206,7 +222,7 @@ static const char * const jeita_name[] = {
 /* Readable windows; FCP (0x20-0x56), ADC (0xb0-0xb5) and eFuse (0xc0-0xd2) are left alone. */
 static bool hi6523_readable(struct device *dev, unsigned int reg)
 {
-	return reg <= 0x13 || (reg >= 0x60 && reg <= 0x70) || (reg >= 0x80 && reg <= 0x81) ||
+	return reg <= 0x13 || (reg >= 0x60 && reg <= 0x70) || (reg >= 0x80 && reg <= 0x81) || reg == HI6523_OTG_RES2 ||
 	       (reg >= 0x90 && reg <= 0x9b) || (reg >= 0xa0 && reg <= 0xa5) ||
 	       (reg >= 0xe8 && reg <= 0xe9);
 }
@@ -222,7 +238,7 @@ static bool hi6523_never(struct device *dev, unsigned int reg)
  */
 static bool hi6523_p2_writeable(struct device *dev, unsigned int reg)
 {
-	return reg == 0x60 || (reg >= 0x90 && reg <= 0x94) || reg == HI6523_WDT_RST || reg == HI6523_WDT_CTRL ||
+	return reg == 0x60 || reg == HI6523_OTG_RES2 || (reg >= 0x90 && reg <= 0x94) || reg == HI6523_WDT_RST || reg == HI6523_WDT_CTRL ||
 	       (reg >= HI6523_IRQ0 && reg <= HI6523_WDT_IRQ);
 }
 
@@ -474,6 +490,8 @@ static void hi6523_jeita_set(struct hi6523 *c, int row)
 	c->cv_mv = (row >= J_0_5 && row <= J_NORMAL) ? c->cv_max_mv : P2_CV_MV;
 	if (user && user < c->cv_mv)
 		c->cv_mv = user;
+	if (c->vdpm_low && c->cv_mv > P6_LO_CV_MV)
+		c->cv_mv = P6_LO_CV_MV;	/* P6: stock pairs VINDPM 4460 with CV <= 4150 */
 	p2_fields[1].val = (((c->cv_mv - 3800) / 50) << 3) | 4;	/* CV code, iterm 300 mA */
 }
 
@@ -587,15 +605,15 @@ static bool hi6523_p2_holds(struct hi6523 *c)
 
 static void hi6523_p2_log(struct hi6523 *c, const char *tag)
 {
-	unsigned int r[8] = {}, regs[8] = { 0x92, 0x91, 0x93, 0x94, 0x60, 0xe9, 0x90, 0x06 }, i;
+	unsigned int r[9] = {}, regs[9] = { 0x92, 0x91, 0x93, 0x94, 0x60, 0xe9, 0x90, 0x06, HI6523_OTG_RES2 }, i;
 
-	for (i = 0; i < 8; i++)
+	for (i = 0; i < 9; i++)
 		regmap_read(c->map, regs[i], &r[i]);
-	dev_info(c->dev, "managed (%s): 92=%02x 91=%02x 93=%02x 94=%02x 60=%02x e9=%02x 90=%02x vbat=%d mV temp=%s%d.%d C jeita=%s cv=%d mV 06=%02x ichg=%d mA%s%s\n",
+	dev_info(c->dev, "managed (%s): 92=%02x 91=%02x 93=%02x 94=%02x 60=%02x e9=%02x 90=%02x vbat=%d mV temp=%s%d.%d C jeita=%s cv=%d mV 06=%02x 8e=%02x ichg=%d mA%s%s\n",
 		 tag, r[0], r[1], r[2], r[3], r[4], r[5], r[6], hi6523_battery_mv(),
 		 c->temp_dc < 0 && c->temp_dc != INT_MIN ? "-" : "",
 		 c->temp_dc == INT_MIN ? 0 : abs(c->temp_dc) / 10, c->temp_dc == INT_MIN ? 0 : abs(c->temp_dc) % 10,
-		 jeita_name[c->band], c->cv_mv, r[7], c->ichg_ma, c->warm ? " (warm)" : "",
+		 jeita_name[c->band], c->cv_mv, r[7], r[8], c->ichg_ma, c->warm ? " (warm)" : "",
 		 c->vbat_low ? " (vbat low)" : "");
 }
 
@@ -751,6 +769,59 @@ static void hi6523_restart(struct hi6523 *c, unsigned int s0, int mv)
 	c->stall_told = false;
 }
 
+/* P6: write the 5 V VINDPM code (bits 4:1 of 0x8e only) and read it back. */
+static int hi6523_vdpm_write(struct hi6523 *c, bool low, const char *why)
+{
+	unsigned int want = low ? P6_VDPM_LO : P6_VDPM_HI, v = 0;
+	int ret = regmap_update_bits(c->map, HI6523_OTG_RES2, OTG_RES2_5V_DPM, want) ?:
+		  regmap_read(c->map, HI6523_OTG_RES2, &v);
+
+	if (!ret && (v & OTG_RES2_5V_DPM) != want)
+		ret = -EIO;
+	dev_info(c->dev, "managed: VDPM %d mV (%s)%s 8e=%02x vbat=%d mV\n", low ? 4460 : 4675, why,
+		 ret ? ": write failed" : "", v, hi6523_battery_mv());
+	return ret;
+}
+
+/*
+ * P6: the stock "weak source" step (hi6523_apply_dpm_policy()). On the 5 V DCP input the chip holds
+ * VBUS at 4675 mV by cutting the charge current (STATUS0 DPM) when adapter, cable and connector sag.
+ * With the DCP input opt-in, charging enabled, the battery below 4000 mV and DPM for 3 passes, lower
+ * VINDPM to 4460 mV with the CV capped at 4150 mV (stock's pair; CV first, then VINDPM); back to
+ * 4675 mV (VINDPM first, then the CV) from 4050 mV, when not allowed, on VBUS loss and at stop.
+ * Returns -EIO on a failed write (the caller counts it as a failed pass).
+ */
+static int hi6523_vdpm_update(struct hi6523 *c, unsigned int s0, int mv, bool en)
+{
+	bool allowed = p2_fields[5].val == P2_IIN_1900 << 2 && en;
+	unsigned int v;
+
+	c->dpm_passes = (s0 & STATUS0_DPM) ? c->dpm_passes + 1 : 0;
+	if (!c->vdpm_low && allowed && mv > 0 && mv < P6_LO_BELOW_MV && c->dpm_passes >= P6_DPM_PASSES) {
+		c->vdpm_low = true;
+		hi6523_jeita_set(c, c->band);
+		if (hi6523_p2_field(c, &p2_fields[1]) || hi6523_vdpm_write(c, true, "input DPM for 3 passes, CV capped 4150 mV")) {
+			c->vdpm_low = false;
+			hi6523_vdpm_write(c, false, "lowering failed");
+			hi6523_jeita_set(c, c->band);
+			return -EIO;
+		}
+		return 0;
+	}
+	if (c->vdpm_low && (!allowed || mv >= P6_HI_FROM_MV)) {
+		if (hi6523_vdpm_write(c, false, !allowed ? "not allowed now" : "battery at 4050 mV or above"))
+			return -EIO;
+		c->vdpm_low = false;
+		hi6523_jeita_set(c, c->band);
+		return hi6523_p2_field(c, &p2_fields[1]) ? -EIO : 0;
+	}
+	/* drift (e.g. a default-mode reset): rewrite the wanted code */
+	if (!regmap_read(c->map, HI6523_OTG_RES2, &v) &&
+	    (v & OTG_RES2_5V_DPM) != (c->vdpm_low ? P6_VDPM_LO : P6_VDPM_HI))
+		return hi6523_vdpm_write(c, c->vdpm_low, "drift, re-applying") ? -EIO : 0;
+	return 0;
+}
+
 static void hi6523_p2_work(struct work_struct *w)
 {
 	struct hi6523 *c = container_of(to_delayed_work(w), struct hi6523, work);
@@ -781,6 +852,13 @@ static void hi6523_p2_work(struct work_struct *w)
 		if (!c->no_vbus)
 			dev_info(c->dev, "managed: no VBUS (STATUS0 0x%02x): waiting for it\n", s0);
 		c->no_vbus = true;
+		c->dpm_passes = 0;
+		if (c->vdpm_low) {
+			/* default mode may reset it anyway; the drift check rewrites it once VBUS is back */
+			c->vdpm_low = false;
+			hi6523_jeita_set(c, c->band);
+			hi6523_vdpm_write(c, false, "VBUS lost");
+		}
 		c->stall = 0;
 		goto again;
 	}
@@ -824,6 +902,10 @@ static void hi6523_p2_work(struct work_struct *w)
 	ichg_changed = hi6523_ichg_update(c, mv);
 	en = !c->ovp && !c->temp_hold;
 	hi6523_term_update(c, s0, mv);
+	if (hi6523_vdpm_update(c, s0, mv, en)) {
+		c->fails++;
+		goto again;
+	}
 	if (row_changed || ichg_changed || c->fails || !hi6523_p2_holds(c) || (en && !(r0 & CHG_REG0_CHG_EN)) ||
 	    (c->temp_hold && (r0 & CHG_REG0_CHG_EN))) {
 		/*
@@ -872,6 +954,8 @@ static void hi6523_p2_stop(void *data)
 	c->managed = false;
 	cancel_delayed_work_sync(&c->work);
 	hi6523_chg_off(c, "driver stop");
+	if (c->vdpm_low)
+		hi6523_vdpm_write(c, false, "driver stop");
 }
 
 static void hi6523_p2_start(struct hi6523 *c, unsigned int s0);
@@ -1030,6 +1114,8 @@ static void hi6523_shutdown(struct i2c_client *client)
 		c->managed = false;
 		cancel_delayed_work_sync(&c->work);
 		hi6523_chg_off(c, "shutdown");
+		if (c->vdpm_low)
+			hi6523_vdpm_write(c, false, "shutdown");
 	}
 }
 
