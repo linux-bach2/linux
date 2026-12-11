@@ -7,6 +7,7 @@
 
 #include "hi6250.dtsi"
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/usb/pd.h>
 
 /*
  * Audio codec + DSP-free PCM (proposed 0052, docs/mainline-audio-port.md). Needs 0051 (asp_power,
@@ -609,6 +610,40 @@
 				 * other rows, without a temperature, below 3400 mV and with IIN 1000 mA.
 				 */
 				hisilicon,charge-current-microamp = <1400000>;
+				/*
+				 * No "power-supplies = <&typec>" on purpose: power_supply_check_supplies() defers
+				 * until the TCPM psy exists, so a FUSB302 probe failure would also block managed
+				 * charging. The driver looks up "tcpm-source-psy-1-0022" by name in its 10 s loop.
+				 */
+			};
+
+			/*
+			 * C3 (Type-C T1). Stock fusb30x_i2c4@22 (fairchild,fusb302, status ok), INT_N
+			 * fairchild,int_n = gpio@fff0e000 pin 0, no pinctrl node on stock (board pull-up
+			 * assumed; an IRQ storm is a pre-registered abort). Device ID 0x91 (FUSB302B rev B),
+			 * read 2026-12-11. Sink only, data role device: the tablet never sources VBUS here
+			 * and dwc2 stays a peripheral. No "self-powered": TCPM's PORT_RESET then keeps Rd on
+			 * CC, so the probe does not make the adapter drop VBUS. No vbus-supply: TCPM only
+			 * enables it as a source. pd-disable: Type-C current (Rp) only, no PD messages, so
+			 * no Hard Reset can cut VBUS. Stock sink PDOs were 5 V/2 A and 9 V/2 A; 9 V needs the
+			 * hi6523 vendor 9 V input setup, which the mainline driver does not do.
+			 */
+			typec: typec@22 {
+				compatible = "fcs,fusb302";
+				reg = <0x22>;
+				interrupt-parent = <&gpio25>;
+				interrupts = <0 IRQ_TYPE_LEVEL_LOW>;
+
+				connector {
+					compatible = "usb-c-connector";
+					label = "USB-C";
+					power-role = "sink";
+					data-role = "device";
+					pd-disable;
+					typec-power-opmode = "default";
+					sink-pdos = <PDO_FIXED(5000, 2000, PDO_FIXED_USB_COMM)>;
+					op-sink-microwatt = <10000000>;
+				};
 			};
 
 			/*
