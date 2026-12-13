@@ -3,6 +3,16 @@
 menu "Hisilicon SoC drivers"
 	depends on ARCH_HISI || COMPILE_TEST
 
+config HI6250_BACH2_SUSPEND
+	bool "Experimental Huawei Bach2 system suspend"
+	depends on ARCH_HISI && ARM64 && OF && SUSPEND && HOTPLUG_CPU
+	depends on ARM_PSCI_FW && CPU_IDLE
+	help
+	  Support the stock Hi6250 AP suspend flag and PSCI CPU_SUSPEND
+	  handshake. Registration requires both bach2_suspend=1 and
+	  mem_sleep_default=s2idle on the kernel command line. Leave
+	  disabled unless testing on a recoverable device.
+
 config KUNPENG_HCCS
 	tristate "HCCS driver on Kunpeng SoC"
 	depends on ACPI
