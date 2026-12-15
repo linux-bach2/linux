@@ -188,6 +188,7 @@ static struct hi6523_field p2_fields[] = {
 #define P2_OVP_RELEASE_MV 100	/* on again below CV - 100 mV (4000 at CV 4100) */
 #define P2_VMIN_MV	3300
 #define P2_PERIOD	(10 * HZ)
+#define VBUS_POLL	(2 * HZ)
 #define P2_OVP_PASSES	2	/* software OVP: consecutive passes above CV + 50 mV */
 #define P2_RECHG_MV	100	/* restart a stalled charger only below CV - 100 mV */
 #define P2_DONE_RECHG_MV 150	/* "done" with the battery this far below CV: HW recharge missed */
@@ -870,6 +871,14 @@ static void hi6523_p2_work(struct work_struct *w)
 
 	if (!c->managed)
 		return;
+	/* In default mode after unplug the watchdog is off. Only poll
+	 * BUCK_OK until the adapter returns, then run the normal checks.
+	 */
+	if (c->no_vbus && !regmap_read(c->map, HI6523_STATUS0, &s0) &&
+	    !(s0 & STATUS0_BUCK_OK)) {
+		schedule_delayed_work(&c->work, VBUS_POLL);
+		return;
+	}
 	if (regmap_write(c->map, HI6523_WDT_RST, 1) || regmap_read(c->map, HI6523_STATUS0, &s0) ||
 	    regmap_read(c->map, HI6523_CHG_REG0, &r0)) {
 		/* Never give up for good: charging goes off (or the chip watchdog drops it); retry next pass. */
@@ -900,7 +909,8 @@ static void hi6523_p2_work(struct work_struct *w)
 			hi6523_vdpm_write(c, false, "VBUS lost");
 		}
 		c->stall = 0;
-		goto again;
+		schedule_delayed_work(&c->work, VBUS_POLL);
+		return;
 	}
 	if (c->no_vbus) {
 		c->no_vbus = false;
@@ -1004,8 +1014,12 @@ static void hi6523_p2_start_work(struct work_struct *w)
 	struct hi6523 *c = container_of(to_delayed_work(w), struct hi6523, start);
 	unsigned int s0;
 
-	if (!regmap_read(c->map, HI6523_STATUS0, &s0))
-		hi6523_p2_start(c, s0);
+	if (regmap_read(c->map, HI6523_STATUS0, &s0)) {
+		dev_warn_ratelimited(c->dev, "managed: STATUS0 read failed, retrying\n");
+		schedule_delayed_work(&c->start, P2_PERIOD);
+		return;
+	}
+	hi6523_p2_start(c, s0);
 }
 
 static void hi6523_p2_start_cancel(void *data)
@@ -1016,22 +1030,26 @@ static void hi6523_p2_start_cancel(void *data)
 static void hi6523_p2_start(struct hi6523 *c, unsigned int s0)
 {
 	u32 ua = 0, uv = 0, ichg_ua = 0;
-	int mv = hi6523_battery_mv(), ret;
+	int mv, ret;
+
+	/* A boot on battery must not leave the first plug waiting a minute.
+	 * Defer battery reads and all writes until VBUS is present.
+	 */
+	if (!(s0 & STATUS0_BUCK_OK)) {
+		if (!c->no_vbus)
+			dev_info(c->dev, "managed: no VBUS (STATUS0 0x%02x): waiting for it\n", s0);
+		c->no_vbus = true;
+		schedule_delayed_work(&c->start, VBUS_POLL);
+		return;
+	}
+	c->no_vbus = false;
+	mv = hi6523_battery_mv();
 
 	if (mv == -ENODEV && c->start_tries++ < 12) {	/* the battery driver may probe later */
 		schedule_delayed_work(&c->start, P2_PERIOD);
 		return;
 	}
 
-	/*
-	 * Preconditions not met (no VBUS, or the battery outside 3300..4150 mV, e.g. still full from a stock boot):
-	 * don't write anything now, but check again every 60 s, so managed charging starts once it is needed.
-	 */
-	if (!(s0 & STATUS0_BUCK_OK)) {
-		dev_info_ratelimited(c->dev, "managed: no VBUS (STATUS0 0x%02x): not yet; rechecking every 60 s\n", s0);
-		schedule_delayed_work(&c->start, 60 * HZ);
-		return;
-	}
 	if (mv < P2_VMIN_MV || mv > 4400) {
 		dev_info_ratelimited(c->dev, "managed: battery %d mV outside %d..4400 mV: not yet; rechecking every 60 s\n",
 				     mv, P2_VMIN_MV);
@@ -1058,8 +1076,8 @@ static void hi6523_p2_start(struct hi6523 *c, unsigned int s0)
 	ret = hi6523_p2_apply(c, !c->ovp && !c->temp_hold, "battery full at start");
 	if (ret) {
 		/* R: e.g. a VBUS glitch during the start; chg_en is 0. Never give up for good. */
-		dev_err(c->dev, "managed: apply failed (%d): charging off, retrying in 60 s\n", ret);
-		schedule_delayed_work(&c->start, 60 * HZ);
+		dev_err(c->dev, "managed: apply failed (%d): charging off, retrying in 10 s\n", ret);
+		schedule_delayed_work(&c->start, P2_PERIOD);
 		return;
 	}
 	c->managed = true;

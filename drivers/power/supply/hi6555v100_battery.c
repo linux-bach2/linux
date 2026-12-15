@@ -110,6 +110,7 @@ struct hi6555v100_bat {
 	ktime_t h_t[AVG_SAMPLES];
 	u32 h_in[AVG_SAMPLES], h_out[AVG_SAMPLES];
 	int h_n, h_i;
+	bool charging;
 	int ocv_uv;
 	int status;
 	int temp_dc;		/* 0.1 C */
@@ -332,6 +333,19 @@ static void hi6555v100_bat_update(struct hi6555v100_bat *b)
 	 * STATUS flapped between Charging and Not charging. Average over the oldest sample in a ~120 s ring
 	 * instead (one counter step is then <= 9 % of it); the instantaneous current until 30 s are covered.
 	 */
+	/* Don't let two minutes of unplugged load mask a new charge, or
+	 * carry charge current into discharge estimates. Keep the capacity
+	 * integrator above continuous, including across these transitions.
+	 */
+	if (have_chg) {
+		bool charging = chg_online && chg_status == POWER_SUPPLY_STATUS_CHARGING;
+
+		if (charging != b->charging) {
+			b->charging = charging;
+			b->h_n = 0;
+			b->h_i = 0;
+		}
+	}
 	o = b->h_n == AVG_SAMPLES ? b->h_i : 0;
 	win_ms = b->h_n ? ktime_ms_delta(now, b->h_t[o]) : 0;
 	if (win_ms >= AVG_MIN_MS)
